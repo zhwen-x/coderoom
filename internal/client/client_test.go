@@ -1,6 +1,7 @@
 package client
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,18 +10,25 @@ import (
 )
 
 func TestNormalizeAddr(t *testing.T) {
+	// Written against the constant rather than the number: the point of the
+	// bare-host cases is "the default port is filled in", and pinning a
+	// literal here would turn the next port change into a puzzle.
+	def := fmt.Sprintf(":%d", protocol.DefaultPort)
 	tests := []struct {
 		in, want string
 		wantErr  bool
 	}{
-		{"192.168.1.10:8080", "192.168.1.10:8080", false},
-		{"192.168.1.10", "192.168.1.10:8080", false},
-		{"http://192.168.1.10:8080", "192.168.1.10:8080", false},
-		{"http://192.168.1.10:8080/", "192.168.1.10:8080", false},
+		{"192.168.1.10:31415", "192.168.1.10:31415", false},
+		{"192.168.1.10", "192.168.1.10" + def, false},
+		{"http://192.168.1.10:31415", "192.168.1.10:31415", false},
+		{"http://192.168.1.10:31415/", "192.168.1.10:31415", false},
+		// An explicitly typed port is kept, whatever it is - a teacher who
+		// moved the server with -addr writes that port on the board.
 		{"  192.168.1.10:9000  ", "192.168.1.10:9000", false},
-		{"teacher-pc", "teacher-pc:8080", false},
+		{"192.168.1.10:8080", "192.168.1.10:8080", false},
+		{"teacher-pc", "teacher-pc" + def, false},
 		{"", "", true},
-		{":8080", "", true},
+		{":31415", "", true},
 	}
 	for _, tc := range tests {
 		got, err := NormalizeAddr(tc.in)

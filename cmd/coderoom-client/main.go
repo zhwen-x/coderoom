@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"coderoom/internal/client"
+	"coderoom/internal/protocol"
 	"coderoom/internal/winui"
 )
 
@@ -29,8 +30,10 @@ func main() {
 	runtime.LockOSThread()
 
 	dataDir := flag.String("data", defaultDataDir(), "本机数据目录（草稿、待上报事件、导出的答卷）")
-	discoveryPort := flag.Int("discovery-port", 8099, "服务端自动发现使用的 UDP 端口")
-	serverAddr := flag.String("server", "", "直接指定服务端地址，如 192.168.1.10:8080（跳过自动发现）")
+	discoveryPort := flag.Int("discovery-port", protocol.DefaultDiscoveryPort,
+		"服务端自动发现使用的 UDP 端口")
+	serverAddr := flag.String("server", "",
+		fmt.Sprintf("直接指定服务端地址，如 192.168.1.10:%d（跳过自动发现）", protocol.DefaultPort))
 	// Headless mode keeps the local API and background loops running without
 	// opening a window. Used for diagnostics and automated testing.
 	noWindow := flag.Bool("no-window", false, "不打开界面窗口，仅运行本地服务（诊断/测试用）")

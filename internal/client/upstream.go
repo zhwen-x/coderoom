@@ -258,7 +258,9 @@ func broadcastTargets(port int) []*net.UDPAddr {
 }
 
 // NormalizeAddr accepts what a student might type - "192.168.1.5",
-// "192.168.1.5:8080", "http://192.168.1.5:8080" - and returns host:port.
+// "192.168.1.5:31415", "http://192.168.1.5:31415" - and returns host:port.
+// A bare host gets the default port, which is the common case: the teacher
+// writes an IP on the board and the port is the same in every room.
 func NormalizeAddr(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -272,7 +274,7 @@ func NormalizeAddr(s string) (string, error) {
 		s = u.Host
 	}
 	if !strings.Contains(s, ":") {
-		s += ":8080"
+		s += fmt.Sprintf(":%d", protocol.DefaultPort)
 	}
 	host, port, err := net.SplitHostPort(s)
 	if err != nil {

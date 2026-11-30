@@ -45,8 +45,8 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		Addr:          ":8080",
-		DiscoveryPort: 8099,
+		Addr:          protocol.DefaultAddr,
+		DiscoveryPort: protocol.DefaultDiscoveryPort,
 		Workers:       2,
 		Language:      judge.DefaultOptions(),
 	}
@@ -134,21 +134,44 @@ func randomToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// LoadConfig reads the persisted config, falling back to defaults.
-func LoadConfig(dataDir string) Config {
+// LoadConfig reads the persisted config, falling back to defaults. The
+// returned notes are anything the teacher should be told about what was read -
+// currently only a port migration - and are meant for the startup log rather
+// than for a decision.
+func LoadConfig(dataDir string) (Config, []string) {
 	cfg := DefaultConfig()
 	b, err := os.ReadFile(filepath.Join(dataDir, "config.json"))
 	if err != nil {
-		return cfg
+		return cfg, nil
 	}
 	_ = json.Unmarshal(b, &cfg)
 	if cfg.Addr == "" {
-		cfg.Addr = ":8080"
+		cfg.Addr = protocol.DefaultAddr
 	}
 	if cfg.DiscoveryPort == 0 {
-		cfg.DiscoveryPort = 8099
+		cfg.DiscoveryPort = protocol.DefaultDiscoveryPort
 	}
-	return cfg
+
+	// A config written by a build whose defaults were 8080/8099 is moved to
+	// the current pair. Only the exact old defaults are touched: a port the
+	// teacher chose themselves stays chosen, and -addr still overrides either
+	// way. Doing this in the loader rather than after the flags are applied is
+	// what keeps those two cases apart.
+	var notes []string
+	if cfg.Addr == protocol.LegacyAddr {
+		cfg.Addr = protocol.DefaultAddr
+		notes = append(notes, fmt.Sprintf(
+			"配置中的监听端口沿用的是旧默认值 %s，已改为 %s（8080 与常见开发工具冲突）；"+
+				"如需保留旧端口请加 -addr %s",
+			protocol.LegacyAddr, protocol.DefaultAddr, protocol.LegacyAddr))
+	}
+	if cfg.DiscoveryPort == protocol.LegacyDiscoveryPort {
+		cfg.DiscoveryPort = protocol.DefaultDiscoveryPort
+		notes = append(notes, fmt.Sprintf(
+			"自动发现端口沿用的是旧默认值 %d，已改为 %d（需与学生端一致）",
+			protocol.LegacyDiscoveryPort, protocol.DefaultDiscoveryPort))
+	}
+	return cfg, notes
 }
 
 func (s *Server) saveConfig() error {
@@ -376,11 +399,11 @@ func LocalIPs() []string {
 func (s *Server) Port() int {
 	_, p, err := net.SplitHostPort(s.cfg.Addr)
 	if err != nil {
-		return 8080
+		return protocol.DefaultPort
 	}
 	n, _ := strconv.Atoi(p)
 	if n == 0 {
-		return 8080
+		return protocol.DefaultPort
 	}
 	return n
 }

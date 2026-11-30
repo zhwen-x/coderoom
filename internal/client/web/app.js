@@ -78,7 +78,18 @@ function sheet(title, body, foot = []) {
 }
 const closeSheet = () => { $('#sheet').hidden = true; };
 $('#sheet-close').addEventListener('click', closeSheet);
-$('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
+
+// Only a press that starts outside the box closes it. A click lands on the
+// common ancestor of its mousedown and mouseup, so dragging to select text -
+// the exported answer path a student wants to copy, for one - used to report
+// #sheet and dismiss the panel mid-selection.
+let sheetPressOutside = false;
+$('#sheet').addEventListener('pointerdown', (e) => {
+  sheetPressOutside = e.target.id === 'sheet';
+});
+$('#sheet').addEventListener('click', (e) => {
+  if (sheetPressOutside && e.target.id === 'sheet') closeSheet();
+});
 
 // -------------------------------------------------------- markdown (subset)
 

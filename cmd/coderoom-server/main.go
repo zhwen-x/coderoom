@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 
+	"coderoom/internal/protocol"
 	"coderoom/internal/server"
 	"coderoom/internal/store"
 	"coderoom/internal/winui"
@@ -26,7 +27,8 @@ import (
 func main() {
 	defaultData := defaultDataDir()
 
-	addr := flag.String("addr", "", "监听地址，如 :8080（留空使用配置文件中的值）")
+	addr := flag.String("addr", "",
+		fmt.Sprintf("监听地址，如 %s（留空使用配置文件中的值）", protocol.DefaultAddr))
 	dataDir := flag.String("data", defaultData, "数据目录（数据库、测试数据、学生代码）")
 	workers := flag.Int("workers", 0, "判题并发数（留空使用配置文件中的值）")
 	openUI := flag.Bool("open", true, "启动后自动在浏览器中打开教师端")
@@ -44,7 +46,10 @@ func main() {
 	}
 	defer st.Close()
 
-	cfg := server.LoadConfig(*dataDir)
+	cfg, notes := server.LoadConfig(*dataDir)
+	for _, n := range notes {
+		logger.Printf("%s", n)
+	}
 	if *addr != "" {
 		cfg.Addr = *addr
 	}

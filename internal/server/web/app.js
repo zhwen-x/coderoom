@@ -101,8 +101,29 @@ function showModal(title, bodyNodes, footNodes = []) {
 }
 function closeModal() { $('#modal').hidden = true; }
 $('#modal-close').addEventListener('click', closeModal);
-$('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+// Clicking the dark area outside the box closes the dialog - but only when the
+// press *started* there. A click event is delivered to the nearest common
+// ancestor of where the pointer went down and where it came up, so selecting a
+// word in a field and releasing a few pixels past its edge used to arrive here
+// with #modal as the target and close the dialog. That cost real work:
+// showModal rebuilds the body from scratch, so a half-written problem went
+// with it. Remembering where the press landed is what tells "clicked outside"
+// apart from "dragged across".
+let modalPressOutside = false;
+$('#modal').addEventListener('pointerdown', (e) => {
+  modalPressOutside = e.target.id === 'modal';
+});
+$('#modal').addEventListener('click', (e) => {
+  if (modalPressOutside && e.target.id === 'modal') closeModal();
+});
+document.addEventListener('keydown', (e) => {
+  // isComposing guards the same loss from the keyboard side: with a Chinese
+  // IME, Escape while the candidate list is open means "drop that word", and
+  // the first wrong candidate while typing a problem statement would otherwise
+  // take the whole dialog with it.
+  if (e.key === 'Escape' && !e.isComposing) closeModal();
+});
 
 // -------------------------------------------------------------------- gate
 

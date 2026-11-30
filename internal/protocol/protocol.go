@@ -13,6 +13,41 @@ package protocol
 
 import "encoding/json"
 
+// Default network ports, shared so the client's discovery broadcast and the
+// server's responder cannot drift apart.
+//
+// Deliberately out-of-the-way. 8080 - the obvious first choice, and what this
+// used to be - is the default for Tomcat, Jenkins, most IDE preview servers
+// and every "python -m http.server 8080" tutorial, all of which are installed
+// on the machines this runs on. Losing that race is not even the bad case:
+// the bad case is binding fine while a *different* program already answers on
+// the teacher's machine, or a student's "IP:8080" reaching something that is
+// not CodeRoom.
+//
+// 31415 and 31416 are pi, which is easy to read out across a classroom,
+// unassigned by IANA, and below Windows' dynamic port range (49152-65535) so
+// the OS cannot have handed one out to an outgoing connection first - a port
+// picked from that upper range would fail to bind once in a while and only on
+// a machine that had been up for hours.
+const (
+	// DefaultPort is the HTTP port: the teacher console and the client API.
+	DefaultPort = 31415
+	// DefaultAddr is DefaultPort as a listen address.
+	DefaultAddr = ":31415"
+	// DefaultDiscoveryPort is the UDP port a client broadcasts on to find the
+	// server. It must match on both sides, which is why it lives here.
+	DefaultDiscoveryPort = 31416
+)
+
+// The ports builds before this change defaulted to. Kept so a data directory
+// written by one of those can be recognised and migrated: left alone, such a
+// server keeps listening on 8080 while new clients broadcast to 31416, and
+// the only symptom a teacher sees is "搜索不到服务端".
+const (
+	LegacyAddr          = ":8080"
+	LegacyDiscoveryPort = 8099
+)
+
 // Judge verdicts.
 const (
 	VerdictPending = "PD"  // queued, not judged yet

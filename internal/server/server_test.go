@@ -567,13 +567,69 @@ func TestConfigPersistsAdminToken(t *testing.T) {
 
 	// A restart must keep the token, or the teacher's open tab breaks every
 	// time the server is restarted mid-session.
-	second, err := New(st, LoadConfig(dir), dir, log.New(io.Discard, "", 0))
+	reloaded, _ := LoadConfig(dir)
+	second, err := New(st, reloaded, dir, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.Config().AdminToken != tok {
 		t.Error("admin token changed across restart")
 	}
+}
+
+// A data directory written by an older build keeps answering on 8080 while
+// newly built clients broadcast to the new discovery port, and the teacher
+// sees nothing but "搜索不到服务端". The migration is the whole reason
+// LoadConfig returns notes, so check both halves of it.
+func TestLoadConfigMigratesLegacyPorts(t *testing.T) {
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/config.json", []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("旧默认值被迁移", func(t *testing.T) {
+		dir := write(t, `{"addr":":8080","discovery_port":8099,"admin_token":"keepme"}`)
+		cfg, notes := LoadConfig(dir)
+		if cfg.Addr != protocol.DefaultAddr {
+			t.Errorf("addr = %q, want %q", cfg.Addr, protocol.DefaultAddr)
+		}
+		if cfg.DiscoveryPort != protocol.DefaultDiscoveryPort {
+			t.Errorf("discovery_port = %d, want %d", cfg.DiscoveryPort, protocol.DefaultDiscoveryPort)
+		}
+		if len(notes) != 2 {
+			t.Errorf("迁移必须说出来，得到 %d 条说明: %v", len(notes), notes)
+		}
+		// Everything else in the file has to survive, or the migration costs
+		// the teacher their open console tab.
+		if cfg.AdminToken != "keepme" {
+			t.Errorf("admin token lost: %q", cfg.AdminToken)
+		}
+	})
+
+	t.Run("教师自己选的端口不动", func(t *testing.T) {
+		dir := write(t, `{"addr":":12345","discovery_port":12346}`)
+		cfg, notes := LoadConfig(dir)
+		if cfg.Addr != ":12345" || cfg.DiscoveryPort != 12346 {
+			t.Errorf("改写了教师指定的端口: %q / %d", cfg.Addr, cfg.DiscoveryPort)
+		}
+		if len(notes) != 0 {
+			t.Errorf("没有迁移却给出了说明: %v", notes)
+		}
+	})
+
+	t.Run("无配置文件时用新默认值", func(t *testing.T) {
+		cfg, notes := LoadConfig(t.TempDir())
+		if cfg.Addr != protocol.DefaultAddr || cfg.DiscoveryPort != protocol.DefaultDiscoveryPort {
+			t.Errorf("默认值不对: %q / %d", cfg.Addr, cfg.DiscoveryPort)
+		}
+		if len(notes) != 0 {
+			t.Errorf("首次启动不该有迁移说明: %v", notes)
+		}
+	})
 }
 
 func itoa(n int64) string {
