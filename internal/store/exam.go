@@ -389,6 +389,69 @@ func hasRun(state string) bool {
 	return false
 }
 
+// EndExpiredExams moves running exams whose deadline has passed to 「已结束」,
+// and returns the ones it changed so the caller can log them.
+//
+// Until this existed, the deadline was enforced only where submissions are
+// written: the exam stayed 「进行中」 for ever, the teacher's page kept saying
+// so, and the only thing that actually knew the exam was over was the error a
+// student got when they pressed 提交. Nobody was going to flip that state -
+// the teacher has gone home, and the client has no business ending an exam
+// for the whole room - so it has to happen here.
+//
+// end_at is stamped with the deadline rather than with now: the sweep runs on
+// a timer, and recording the moment the sweep noticed would quietly move the
+// exam's own finishing time by however long the tick happened to be.
+func (s *Store) EndExpiredExams(ctx context.Context, nowMS int64) ([]*Exam, error) {
+	var out []*Exam
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		// The deadline is end_at when set, otherwise start_at + duration. An
+		// exam with neither runs until the teacher ends it, which is what a
+		// teacher who left both blank asked for.
+		//
+		// duration_min = 0 means 不限时 and must be excluded explicitly. Folded
+		// into a COALESCE it reads as "deadline = 开考时刻", and since 开考
+		// stamps start_at, every untimed exam would have ended itself seconds
+		// after the teacher started it.
+		const deadline = `CASE
+			WHEN end_at IS NOT NULL THEN end_at
+			WHEN start_at IS NOT NULL AND duration_min > 0
+			  THEN start_at + duration_min * 60000
+			ELSE NULL END`
+		rows, err := tx.QueryContext(ctx, `
+			SELECT `+examCols+` FROM exams
+			WHERE state = ? AND `+deadline+` IS NOT NULL AND `+deadline+` <= ?`,
+			protocol.ExamStateRunning, nowMS)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			e, err := scanExam(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, e)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, e := range out {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE exams SET state=?, end_at=`+deadline+`, updated_at=?
+				WHERE id=?`, protocol.ExamStateEnded, nowMS, e.ID); err != nil {
+				return err
+			}
+			e.State = protocol.ExamStateEnded
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SetExamState advances the lifecycle. start_at is stamped on the transition
 // into running when the teacher did not schedule one, so the countdown always
 // has a server-side origin.

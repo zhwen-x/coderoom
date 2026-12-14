@@ -27,6 +27,11 @@ const heartbeatGraceMS = 45_000
 // stopped reporting.
 const offlineSweepInterval = 10 * time.Second
 
+// examSweepInterval is how often the server looks for exams whose time is up.
+// Ten seconds of lag on a 「已结束」 label is invisible to a teacher and keeps
+// this off the heartbeat path, where it would run once per student per beat.
+const examSweepInterval = 10 * time.Second
+
 // sweepOfflineSessions raises the one event no client can send: its own death.
 //
 // Everything else in the event log is self-reported, which means a student who
@@ -57,6 +62,34 @@ func (s *Server) sweepOfflineSessions(ctx context.Context) {
 				})
 				s.logger.Printf("告警: %s(%s) 客户端失联，机器 %s",
 					sess.Name, sess.StudentNo, sess.MachineName)
+			}
+		}
+	}
+}
+
+// sweepExpiredExams ends exams whose deadline has passed.
+//
+// The transition nobody else can make. A teacher who set 「时长 60 分钟」 has
+// said when the exam ends and has no reason to come back and say it again,
+// the client cannot end an exam for the whole room, and the deadline was
+// previously consulted only when a submission was written - so an exam whose
+// time was up went on calling itself 「进行中」 on the teacher's own screen
+// while refusing every 提交 behind the scenes. That gap is this loop.
+func (s *Server) sweepExpiredExams(ctx context.Context) {
+	ticker := time.NewTicker(examSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ended, err := s.st.EndExpiredExams(ctx, store.NowMS())
+			if err != nil {
+				s.logger.Printf("考试到点巡检: %v", err)
+				continue
+			}
+			for _, e := range ended {
+				s.logger.Printf("考试「%s」(#%d) 已到交卷时间，状态改为已结束", e.Name, e.ID)
 			}
 		}
 	}

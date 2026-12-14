@@ -166,6 +166,39 @@ async function start() {
   }
   await refreshExams();
   switchView('exams');
+  setInterval(pollExams, EXAM_POLL_MS);
+}
+
+// The exam list is the one thing on this page that changes without the teacher
+// touching anything: an exam ends when its deadline passes, whether or not
+// anyone is watching. Before this, the page kept saying 「进行中」 until
+// somebody pressed 刷新 - and the person most likely to be looking at it
+// during an exam is the person least likely to press anything.
+//
+// Re-rendering on every poll would reopen the invigilation stream every few
+// seconds, so the page is rebuilt only when the list actually differs.
+const EXAM_POLL_MS = 10000;
+
+const examsSignature = (list) => (list || [])
+  .map((e) => `${e.id}:${e.state}:${e.policy_version}:${e.show_results ? 1 : 0}`)
+  .join('|');
+
+async function pollExams() {
+  let list;
+  try { list = await api('/exams'); } catch { return; } // a blip; next tick retries
+  if (examsSignature(list) === examsSignature(S.exams)) return;
+
+  const was = S.exams.find((x) => x.id === S.examId);
+  S.exams = list;
+  examContext();
+  render();
+
+  // Worth a word rather than a silent redraw: the state of the exam being
+  // invigilated changing under the teacher is news.
+  const now = S.exams.find((x) => x.id === S.examId);
+  if (was && now && was.state !== now.state) {
+    toast(`「${now.name}」状态已变为「${STATE_LABEL[now.state] || now.state}」`);
+  }
 }
 
 function switchView(v) {
@@ -193,7 +226,9 @@ function setMain(...nodes) { $('#view').replaceChildren(...nodes.flat().filter(B
 
 function examContext() {
   const e = S.exams.find((x) => x.id === S.examId);
-  $('#ctx').textContent = e ? `当前: ${e.name} (${e.state})` : '未选择考试';
+  $('#ctx').textContent = e
+    ? `当前: ${e.name}（${STATE_LABEL[e.state] || e.state}）`
+    : '未选择考试';
 }
 
 // ---------------------------------------------------------------- exam view
@@ -291,6 +326,7 @@ function examControlPanel() {
     ),
     el('p', { class: 'muted' },
       '发布后学生可登录但看不到题面；开考后才下发题面并开始倒计时。'),
+    examTiming(e),
     policyRow(e),
   );
   api(`/exams/${e.id}`).then((d) => {
@@ -317,6 +353,51 @@ function examControlPanel() {
       ))))));
   }).catch(() => {});
   return box;
+}
+
+// examTiming spells out when this exam ends, which the page never used to say
+// anywhere. A teacher who typed 「时长 60 分钟」 at creation had no way to see
+// the resulting 交卷 time, when it had passed, or how long was left - and
+//「还有多久」 is the question actually being asked while walking the room.
+//
+// The remaining time ticks on its own. Computed once per render it would sit
+// frozen between polls and then jump, and a 「剩余」 that disagrees with the
+// clock on the wall is worse than no 「剩余」 at all. The interval stops itself
+// once the line it writes to has been replaced by a later render, so nothing
+// has to remember to cancel it.
+function examTiming(e) {
+  const deadline = e.end_at || (e.start_at && e.duration_min
+    ? e.start_at + e.duration_min * 60000
+    : null);
+  if (!e.start_at && !deadline) {
+    return el('p', { class: 'muted small' },
+      '未设定开始时间与时长：这场不会自动结束，由教师点「结束」收场。');
+  }
+
+  const line = el('p', { class: 'muted small' });
+  const fill = () => {
+    const bits = [];
+    if (e.start_at) bits.push(`开考 ${fmtTime(e.start_at)}`);
+    if (deadline) bits.push(`交卷 ${fmtTime(deadline)}`);
+    let tail = null;
+    if (deadline && e.state === 'running') {
+      const left = deadline - Date.now();
+      tail = left > 0
+        ? el('span', {}, `剩余 ${fmtDur(left)}`)
+        // Between the deadline and the next sweep. Saying so is better than a
+        // bare 「进行中」, which is the thing that started all this.
+        : el('span', { class: 'warn' }, '已过交卷时间，正在自动结束…');
+    }
+    setKids(line, bits.join(' · ') + (tail ? ' · ' : ''), tail);
+  };
+  fill();
+  if (deadline && e.state === 'running') {
+    const tick = setInterval(() => {
+      if (!line.isConnected) return clearInterval(tick);
+      fill();
+    }, 1000);
+  }
+  return line;
 }
 
 // ------------------------------------------------------------ monitor policy

@@ -422,6 +422,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	go s.serveDiscovery(ctx)
 	go s.sweepOfflineSessions(ctx)
+	go s.sweepExpiredExams(ctx)
 
 	srv := &http.Server{
 		Addr:              s.cfg.Addr,

@@ -787,3 +787,99 @@ func TestRoomRestoresSettingReachesTheClient(t *testing.T) {
 		t.Errorf("client not told about the room: %+v", hb.Policy)
 	}
 }
+
+// An exam whose time is up has to say so. Before the sweep existed the
+// deadline was consulted only when a submission was written, so a finished
+// exam went on calling itself 「进行中」 on the teacher's page while quietly
+// refusing every 提交 - and the teacher's only clue was a student complaining.
+func TestExpiredExamEndsItself(t *testing.T) {
+	h := newHarness(t)
+	problemID, _ := h.seedExam()
+
+	// A 30-minute exam that started 40 minutes ago.
+	past := store.NowMS() - 40*60_000
+	var e store.Exam
+	status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+		"name": "已经到点的考试", "type": "exam", "state": "running",
+		"start_at": past, "duration_min": 30,
+		"items": []map[string]any{{"problem_id": problemID, "score": 100}},
+	}, true)
+	h.mustJSON(status, raw, &e)
+
+	ended, err := h.st.EndExpiredExams(context.Background(), store.NowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ended) != 1 || ended[0].ID != e.ID {
+		t.Fatalf("到点的考试没有被结束: %+v", ended)
+	}
+
+	var got store.Exam
+	status, raw = h.do(http.MethodGet, "/api/teacher/exams/"+itoa(e.ID), nil, true)
+	h.mustJSON(status, raw, &got)
+	if got.State != protocol.ExamStateEnded {
+		t.Errorf("教师端读到的状态仍是 %q", got.State)
+	}
+	// The finishing time recorded must be the deadline itself, not the moment
+	// the sweep got round to noticing - otherwise every tick of lag silently
+	// extends the exam in the record.
+	if got.EndAt == nil {
+		t.Fatal("结束时间没有记下来")
+	}
+	if want := past + 30*60_000; *got.EndAt != want {
+		t.Errorf("end_at = %d，应为交卷时刻 %d（相差 %d ms）", *got.EndAt, want, *got.EndAt-want)
+	}
+
+	// Idempotent: a second sweep has nothing to do.
+	again, err := h.st.EndExpiredExams(context.Background(), store.NowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != 0 {
+		t.Errorf("重复结束了已经结束的考试: %+v", again)
+	}
+}
+
+// Practice sessions and exams with no deadline run until the teacher says
+// otherwise. Ending those on a timer would close a lunchtime practice room
+// nobody asked to close.
+//
+// 时长=0 is the case that matters most here, and the one the first version of
+// this sweep got wrong: 「0 表示不限」 in the editor, but written as
+// COALESCE(end_at, start_at + duration_min*60000) it means "ends the moment it
+// starts" - and since 开考 stamps start_at, every untimed exam would have shut
+// itself down within one tick of the teacher starting it.
+func TestExamsWithoutADeadlineAreLeftAlone(t *testing.T) {
+	h := newHarness(t)
+	problemID, examID := h.seedExam() // running, no start_at, no duration
+	_, practiceID := h.seedPractice()
+
+	// Started just now, 不限时 - exactly what 开考 produces for an exam whose
+	// 时长 was left at 0.
+	var untimed store.Exam
+	status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+		"name": "不限时的考试", "type": "exam", "state": "running",
+		"start_at": store.NowMS(), "duration_min": 0,
+		"items": []map[string]any{{"problem_id": problemID, "score": 100}},
+	}, true)
+	h.mustJSON(status, raw, &untimed)
+
+	ended, err := h.st.EndExpiredExams(context.Background(),
+		store.NowMS()+365*24*3600_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range ended {
+		if x.ID == examID || x.ID == practiceID || x.ID == untimed.ID {
+			t.Errorf("没有设定时长的「%s」被自动结束了", x.Name)
+		}
+	}
+
+	// And the state the teacher reads back has to agree.
+	var got store.Exam
+	status, raw = h.do(http.MethodGet, "/api/teacher/exams/"+itoa(untimed.ID), nil, true)
+	h.mustJSON(status, raw, &got)
+	if got.State != protocol.ExamStateRunning {
+		t.Errorf("不限时的考试状态变成了 %q", got.State)
+	}
+}
