@@ -129,6 +129,14 @@ const (
 	EvGuardFailed      = "guard_failed"
 	EvGuardUnavailable = "guard_unavailable"
 	EvGuardRecovered   = "guard_recovered"
+	// EvGuardIneffective is raised when every step of the lock succeeded and
+	// the machine is still not locked - a firewall switched off by security
+	// software, or a proxy on the local network that the block does not
+	// cover. Separate from guard_failed because nothing the client was asked
+	// to do went wrong, and separate from nothing at all because a teacher
+	// who is told "已管控" and is not actually protected is worse off than one
+	// who is told nothing.
+	EvGuardIneffective = "guard_ineffective"
 )
 
 // Command types on the server -> client control channel.
@@ -405,6 +413,13 @@ type GuardReport struct {
 	USB       bool   `json:"usb_blocked"`
 	Internet  bool   `json:"internet_blocked"`
 	Error     string `json:"error,omitempty"`
+	// Leaking says the internet block went in and the machine can still reach
+	// the internet anyway, with LeakReason naming what was found. Reported on
+	// every heartbeat rather than only as an event, because this is the one
+	// condition a teacher must be able to see at a glance in the dashboard:
+	// everything else about such a machine looks exactly like a locked one.
+	Leaking    bool   `json:"leaking,omitempty"`
+	LeakReason string `json:"leak_reason,omitempty"`
 }
 
 type HeartbeatResponse struct {

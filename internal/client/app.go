@@ -796,6 +796,7 @@ func (a *App) heartbeat(ctx context.Context) {
 		Guard: &protocol.GuardReport{
 			Supported: gs.Supported, Active: gs.Active,
 			USB: gs.USB, Internet: gs.Internet, Error: gs.LastError,
+			Leaking: gs.Leaking, LeakReason: gs.LeakReason,
 		},
 	})
 	if err != nil {

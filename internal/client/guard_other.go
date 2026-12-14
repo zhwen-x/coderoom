@@ -40,6 +40,14 @@ func (nullEnforcer) restoreFirewall(firewallSnapshot) error  { return errUnsuppo
 func (nullEnforcer) installRecovery(string, int, bool) error { return errUnsupported }
 func (nullEnforcer) removeRecovery(string) error             { return errUnsupported }
 
+// Nothing is ever blocked on this build, so there is nothing to verify. The
+// probe in particular must not run: it would dial the internet from a machine
+// that is not under any kind of control, and report on a block that does not
+// exist.
+func (nullEnforcer) publicReachable() bool              { return false }
+func (nullEnforcer) firewallDisabledProfiles() []string { return nil }
+func (nullEnforcer) proxyInUse() string                 { return "" }
+
 func guardJournalPath(dataDir string) string {
 	return filepath.Join(dataDir, "guard.json")
 }

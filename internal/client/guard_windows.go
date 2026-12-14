@@ -5,6 +5,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,6 +236,114 @@ func netshOutput(args ...string) (string, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// -------------------------------------------------- is the block real?
+
+// publicProbeTargets are the addresses used to find out whether this machine
+// can still reach the internet.
+//
+// Three different operators in three different /8s, all of them inside the
+// ranges publicIPv4Ranges blocks, all answering TCP so the probe needs no DNS
+// - name resolution is itself one of the things the block takes away, and a
+// probe that depended on it would report every blocked machine as unreachable
+// for the wrong reason. Chosen by measurement on a real lab network rather
+// than by reputation: 8.8.8.8 and DNSPod were either slow or filtered there.
+var publicProbeTargets = []string{
+	"114.114.114.114:53",
+	"223.5.5.5:53",
+	"1.2.4.8:53",
+}
+
+// publicProbeTimeout is short on purpose. This runs inside Apply, twice, and
+// every working target answered in well under 150ms on the test machine; a
+// generous timeout would only make a blocked machine wait longer to find out
+// what it already knows.
+const publicProbeTimeout = 1500 * time.Millisecond
+
+// publicReachable dials the probe targets in parallel and reports whether any
+// of them answered.
+func (w *winEnforcer) publicReachable() bool {
+	type result struct{ ok bool }
+	ch := make(chan result, len(publicProbeTargets))
+	for _, addr := range publicProbeTargets {
+		go func(addr string) {
+			c, err := net.DialTimeout("tcp4", addr, publicProbeTimeout)
+			if err == nil {
+				_ = c.Close()
+			}
+			ch <- result{ok: err == nil}
+		}(addr)
+	}
+	for range publicProbeTargets {
+		if (<-ch).ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Firewall profile switches, read from the registry rather than from netsh:
+// the value is a DWORD with the same meaning in every language, while
+// "netsh advfirewall show allprofiles state" prints localised text that would
+// have to be matched per language - the mistake this file's header warns
+// about.
+const firewallPolicyKey = `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy`
+
+var firewallProfiles = []struct{ key, name string }{
+	{"DomainProfile", "域"},
+	{"StandardProfile", "专用"}, // what the UI calls 专用网络
+	{"PublicProfile", "公用"},
+}
+
+// firewallDisabledProfiles lists the profiles whose firewall is switched off.
+//
+// A missing value counts as on, which is the Windows default. Erring that way
+// matters: this feeds a warning shown to a teacher, and inventing one on a
+// machine that is in fact protected would teach them to ignore the real ones.
+func (w *winEnforcer) firewallDisabledProfiles() []string {
+	var off []string
+	for _, p := range firewallProfiles {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+			firewallPolicyKey+`\`+p.key, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		v, _, err := k.GetIntegerValue("EnableFirewall")
+		k.Close()
+		if err == nil && v == 0 {
+			off = append(off, p.name)
+		}
+	}
+	return off
+}
+
+// proxyInUse reports the proxy this machine browses through, when that proxy
+// sits somewhere the block cannot reach.
+//
+// WinINET's per-user setting is the one that matters: it is what Edge, Chrome
+// and anything else using the system proxy follow, and it is what a lab image
+// configures when the school routes web traffic through a proxy server. A
+// proxy on a public address needs no warning - the block already stops it.
+func (w *winEnforcer) proxyInUse() string {
+	k, err := registry.OpenKey(registry.CURRENT_USER,
+		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
+		registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	if on, _, err := k.GetIntegerValue("ProxyEnable"); err != nil || on == 0 {
+		return ""
+	}
+	server, _, err := k.GetStringValue("ProxyServer")
+	if err != nil || strings.TrimSpace(server) == "" {
+		return ""
+	}
+	if !proxyBypassesBlock(server) {
+		return ""
+	}
+	return strings.TrimSpace(server)
 }
 
 // ------------------------------------------------------------ boot recovery

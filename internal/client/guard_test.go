@@ -27,6 +27,14 @@ type fakeEnforcer struct {
 	ownerPID    int
 
 	failOn map[string]error
+
+	// What the post-apply check sees. reachable is a function of the rules on
+	// purpose: the default fake behaves like a machine whose firewall works,
+	// so every existing test keeps meaning what it meant.
+	reachableWhenBlocked bool     // a firewall that is not enforcing anything
+	internetDown         bool     // a machine with no internet at all
+	firewallOff          []string // profiles reported as switched off
+	proxy                string   // a proxy the block does not cover
 }
 
 func newFakeEnforcer() *fakeEnforcer {
@@ -122,6 +130,22 @@ func (f *fakeEnforcer) removeRecovery(name string) error {
 	delete(f.tasks, recoveryTickName)
 	return nil
 }
+
+// publicReachable mirrors a real machine: reachable until the rules go in,
+// and after that only if something is stopping them from working.
+func (f *fakeEnforcer) publicReachable() bool {
+	f.calls = append(f.calls, "publicReachable")
+	if f.internetDown {
+		return false
+	}
+	if f.rules["v4"] || f.rules["v6"] {
+		return f.reachableWhenBlocked
+	}
+	return true
+}
+
+func (f *fakeEnforcer) firewallDisabledProfiles() []string { return f.firewallOff }
+func (f *fakeEnforcer) proxyInUse() string                 { return f.proxy }
 
 // locked reports whether the machine is in any way still constrained.
 func (f *fakeEnforcer) locked() bool {
@@ -662,5 +686,179 @@ func TestChangingTheRoomSettingClearsAStaleBootTask(t *testing.T) {
 	}
 	if !h.enf.tasks[recoveryTickName] {
 		t.Error("每分钟恢复任务丢了")
+	}
+}
+
+// ------------------------------------------------- is the block real? (M4.1)
+
+// The failure this check exists for: every step of the lock succeeds, the
+// teacher is told 「已管控」, and the student is still on the internet. A
+// firewall that security software has switched off accepts rules and enforces
+// none of them, and nothing else in the client can tell the difference.
+func TestApplyReportsAFirewallThatIsNotEnforcing(t *testing.T) {
+	h := newGuardHarness(t)
+	h.enf.reachableWhenBlocked = true // rules go in, traffic still flows
+	h.enf.firewallOff = []string{"专用", "公用"}
+
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("应用不应失败：规则本身都加上了，失效的是这台机器: %v", err)
+	}
+
+	st := h.g.Status()
+	if !st.Active {
+		t.Error("管控仍然是生效中的状态：封锁无效不是回滚的理由")
+	}
+	if !st.Leaking {
+		t.Fatal("没有报出「外网未拦住」")
+	}
+	if !strings.Contains(st.LeakReason, "防火墙已关闭") ||
+		!strings.Contains(st.LeakReason, "专用") {
+		t.Errorf("理由没说清是哪个配置文件被关了: %q", st.LeakReason)
+	}
+	if st.LastError != "" {
+		t.Errorf("这不是错误，不该写进 LastError: %q", st.LastError)
+	}
+	if !h.sawEvent(protocol.EvGuardIneffective) {
+		t.Error("没有上报 guard_ineffective 事件")
+	}
+	// And the lock still has to be undoable, because it is still applied.
+	if err := h.g.Release("测试结束"); err != nil {
+		t.Fatalf("解除失败: %v", err)
+	}
+	if h.enf.locked() {
+		t.Error("解除后机器仍处于管控状态")
+	}
+	if h.g.Status().Leaking {
+		t.Error("解除后仍报着「外网未拦住」")
+	}
+}
+
+// The other way a successful block stops nothing: the machine browses through
+// a proxy on the local network, which this design permits on purpose so the
+// judge server and the classroom software keep working. No amount of probing
+// public addresses reveals it - the proxy is reachable precisely because it is
+// not a public address.
+func TestApplyReportsAProxyTheBlockDoesNotCover(t *testing.T) {
+	h := newGuardHarness(t)
+	h.enf.proxy = "192.168.1.8:8080" // rules work; the traffic goes elsewhere
+
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	st := h.g.Status()
+	if !st.Leaking {
+		t.Fatal("经局域网代理上网时没有报出封锁无效")
+	}
+	if !strings.Contains(st.LeakReason, "192.168.1.8:8080") {
+		t.Errorf("理由里没有代理地址，教师无从下手: %q", st.LeakReason)
+	}
+}
+
+// A working machine must stay quiet, or the warning becomes noise and gets
+// ignored on the day it is real.
+func TestApplyStaysQuietWhenTheBlockWorks(t *testing.T) {
+	h := newGuardHarness(t)
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.g.Status(); st.Leaking {
+		t.Errorf("封锁生效却报了警: %q", st.LeakReason)
+	}
+	if h.sawEvent(protocol.EvGuardIneffective) {
+		t.Error("封锁生效却上报了 guard_ineffective")
+	}
+}
+
+// A machine that had no internet to begin with cannot show anything about
+// whether the block works. Reporting it as leaking would accuse every offline
+// lab machine of a hole it does not have.
+func TestApplyDoesNotAccuseAMachineWithNoInternet(t *testing.T) {
+	h := newGuardHarness(t)
+	h.enf.internetDown = true
+	h.enf.reachableWhenBlocked = true // would look like a leak if probed naively
+
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.g.Status(); st.Leaking {
+		t.Errorf("本来就没有外网的机器被报成了封锁无效: %q", st.LeakReason)
+	}
+}
+
+// A USB-only policy touches the firewall not at all, so there is nothing to
+// verify and nothing to dial. Probing anyway would mean every locked machine
+// in a room with no internet rule still reaches out to the internet.
+func TestUSBOnlyPolicyNeverProbesTheInternet(t *testing.T) {
+	h := newGuardHarness(t)
+	p := bothBlocked()
+	p.BlockInternet = false
+
+	if err := h.g.Apply(p, someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(h.enf.calls, ","), "publicReachable") {
+		t.Errorf("只禁 U 盘的策略也去探测了公网: %v", h.enf.calls)
+	}
+	if st := h.g.Status(); st.Leaking {
+		t.Error("只禁 U 盘的策略报出了外网封锁无效")
+	}
+}
+
+// The baseline probe has to be taken with the machine unblocked, which means
+// after any previous lock has been released. Taken before that, a policy
+// change from "block" to "block" would read the machine as having no internet
+// and quietly stop checking.
+func TestBaselineIsTakenAfterThePreviousLockIsReleased(t *testing.T) {
+	h := newGuardHarness(t)
+	usbOnly := bothBlocked()
+	usbOnly.BlockInternet = false
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	h.enf.reachableWhenBlocked = true
+	h.enf.firewallOff = []string{"专用"}
+
+	// Changing the shape of the lock re-applies, and the re-apply has to
+	// re-check rather than inherit the earlier verdict.
+	if err := h.g.Apply(usbOnly, someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.g.Status(); st.Leaking {
+		t.Errorf("策略已不再封锁外网，却还挂着外网告警: %q", st.LeakReason)
+	}
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.g.Status(); !st.Leaking {
+		t.Error("重新应用封锁后没有再次检查出失效")
+	}
+}
+
+func TestProxyBypassesBlock(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+		why  string
+	}{
+		{"", false, "没有设代理"},
+		{"192.168.1.8:8080", true, "局域网里的代理机不受本机规则约束"},
+		{"10.0.0.1:3128", true, "同上"},
+		{"172.16.5.4:8080", true, "同上"},
+		// The case that must not cry wolf: a proxy on this machine fetches
+		// from this machine, and that traffic is blocked like any other.
+		{"127.0.0.1:7890", false, "本机代理自己的上游也被封了"},
+		{"localhost:7890", false, "同上"},
+		{"proxy.school.lan:8080", true, "域名无法在封锁下解析，按最坏情况报出"},
+		{"203.0.113.9:8080", false, "公网代理本来就在封锁范围内"},
+		{"http=10.1.2.3:8080;https=10.1.2.3:8080", true, "逐项检查"},
+		{"http=203.0.113.9:8080", false, "逐项检查"},
+		// One bypass is enough - that is all a student needs.
+		{"http=203.0.113.9:8080;https=192.168.0.9:8080", true, "有一项能绕过就算绕过"},
+		{"http=127.0.0.1:7890;https=192.168.0.9:8080", true, "本机代理不算，局域网那条算"},
+	} {
+		if got := proxyBypassesBlock(tc.in); got != tc.want {
+			t.Errorf("proxyBypassesBlock(%q) = %v, want %v（%s）",
+				tc.in, got, tc.want, tc.why)
+		}
 	}
 }

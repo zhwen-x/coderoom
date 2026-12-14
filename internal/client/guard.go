@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,6 +147,27 @@ type enforcer interface {
 	// the every-minute one.
 	installRecovery(taskName string, ownerPID int, bootTask bool) error
 	removeRecovery(taskName string) error
+
+	// The three below answer one question: is a block that was applied
+	// without error actually stopping anything? Adding a firewall rule
+	// succeeds whether or not the firewall is switched on, and a rule that
+	// covers every public address still covers nothing a student uses if
+	// their browser talks to a proxy on the local network. Both cases report
+	// exactly like a locked machine, which is the worst failure this file can
+	// have: a teacher who has been told "已管控" stops watching.
+
+	// publicReachable reports whether some address on the public internet
+	// answers right now. Used twice - before the block and after - because a
+	// machine with no internet to begin with proves nothing either way.
+	publicReachable() bool
+	// firewallDisabledProfiles names the firewall profiles that are switched
+	// off on this machine, which is the usual reason a rule is accepted and
+	// then never enforced. Empty on a machine whose firewall is on.
+	firewallDisabledProfiles() []string
+	// proxyInUse returns the configured proxy address when this machine
+	// reaches the internet through one on the local network, which the block
+	// deliberately permits. Empty when there is no such proxy.
+	proxyInUse() string
 }
 
 // guardDeps is what the guard needs from its surroundings.
@@ -164,6 +187,10 @@ type Guard struct {
 	applied     *journal // non-nil while this process holds a lock
 	lastErr     string
 	lastEmitted string // suppresses repeating a standing condition
+	// leak is what the post-apply check found, empty when the block was
+	// proven to bite. Not journalled: it describes the machine, not something
+	// that has to be undone.
+	leak string
 }
 
 func newGuard(d guardDeps) *Guard {
@@ -187,6 +214,12 @@ type GuardStatus struct {
 	USB       bool   `json:"usb_blocked"`
 	Internet  bool   `json:"internet_blocked"`
 	LastError string `json:"last_error"`
+	// Leaking and LeakReason describe an internet block that went in cleanly
+	// and does not work. Kept apart from LastError: nothing the client was
+	// asked to do failed, so calling it an error would send a teacher looking
+	// in the wrong place.
+	Leaking    bool   `json:"leaking"`
+	LeakReason string `json:"leak_reason"`
 }
 
 func (g *Guard) Status() GuardStatus {
@@ -198,8 +231,57 @@ func (g *Guard) Status() GuardStatus {
 		st.Active = true
 		st.USB = g.applied.USB != nil
 		st.Internet = g.applied.Firewall != nil
+		st.Leaking = g.leak != ""
+		st.LeakReason = g.leak
 	}
 	return st
+}
+
+// proxyBypassesBlock reports whether a ProxyServer value points somewhere the
+// internet block does not reach.
+//
+// Loopback is the case worth getting right, and it is not a bypass. A proxy
+// running on this machine - Clash, v2ray, a corporate agent - has to reach its
+// own upstream from this machine, and that traffic is blocked like any other,
+// so the student gets a proxy error instead of a web page. Counting it would
+// put a red warning on every developer's machine and teach a teacher to
+// ignore the colour.
+//
+// A proxy on another LAN address is the real bypass: it is reachable because
+// the block permits the local network on purpose, and it does its fetching
+// from a machine nobody locked.
+//
+// The value may be a bare "host:port" or a per-scheme list such as
+// "http=10.0.0.1:8080;https=10.0.0.1:8080", so every entry is examined and one
+// bypass is enough - that is all a student needs.
+func proxyBypassesBlock(server string) bool {
+	for _, part := range strings.Split(server, ";") {
+		if i := strings.Index(part, "="); i >= 0 {
+			part = part[i+1:]
+		}
+		host := strings.TrimSpace(part)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host == "" || strings.EqualFold(host, "localhost") {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			// A name. It cannot be resolved once the block is in force - DNS
+			// is one of the things the block takes away - and a proxy named
+			// by hostname in a lab image is on the LAN more often than not,
+			// so it is reported and the wording leaves room for doubt.
+			return true
+		}
+		if ip.IsLoopback() {
+			continue
+		}
+		if ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
 }
 
 // ------------------------------------------------------------------ journal
@@ -302,6 +384,12 @@ func (g *Guard) Apply(p protocol.Policy, info applyInfo) error {
 		}
 	}
 
+	// Baseline for the check at the end of this function, taken with the
+	// machine unblocked - which is why it comes after the release above. A
+	// machine with no internet in the first place can prove nothing about
+	// whether the block works, and must not be reported as leaking.
+	reachableBefore := wantNet && g.d.enf.publicReachable()
+
 	j := &journal{
 		Version:   journalVersion,
 		AppliedAt: g.d.now().UnixMilli(),
@@ -372,7 +460,67 @@ func (g *Guard) Apply(p protocol.Policy, info applyInfo) error {
 			"usb_blocked": wantUSB, "internet_blocked": wantNet,
 		},
 	})
+	// Last, and deliberately after the lock is recorded as held: a block that
+	// does not bite is still a block that has to be undone, and finding out
+	// it was useless must never be a reason to leave the machine changed.
+	if wantNet {
+		g.verifyNetBlock(reachableBefore)
+	}
 	return nil
+}
+
+// verifyNetBlock asks whether a block that reported success actually stops
+// anything, and records what it found when the answer is no.
+//
+// This exists because every step of blocking the internet can succeed on a
+// machine where blocking the internet does not work. netsh accepts a rule
+// whether or not the firewall is switched on, and a rule covering every
+// public address covers nothing a student does if their browser talks to a
+// proxy on the local network - which this design permits on purpose, so the
+// judge server and the classroom software keep working. Both machines report
+// themselves as locked, which is worse than reporting nothing: a teacher who
+// has been told 「已管控」 stops watching that student.
+//
+// It does not fail the apply. The lock is real, the USB half may well be
+// working, and tearing it down would help nobody. What it does is give the
+// condition a name, on the dashboard and in the event log, while the exam can
+// still be changed.
+func (g *Guard) verifyNetBlock(reachableBefore bool) {
+	g.leak = ""
+	var found []string
+
+	// A proxy is reached through an address the block permits by design, so
+	// probing public addresses can never reveal it. It has to be looked up.
+	if addr := g.d.enf.proxyInUse(); addr != "" {
+		found = append(found, fmt.Sprintf(
+			"本机设置了代理 %s，它不在封锁范围内（局域网是按设计放通的），"+
+				"学生很可能照样能上网", addr))
+	}
+
+	// And the other half, measured rather than looked up: if a public address
+	// still answers after the rules went in, they are not being enforced.
+	if reachableBefore && g.d.enf.publicReachable() {
+		if off := g.d.enf.firewallDisabledProfiles(); len(off) > 0 {
+			found = append(found, fmt.Sprintf(
+				"Windows 防火墙已关闭（%s），规则加得进去但不会生效"+
+					"（常见于安全软件接管了防火墙）", strings.Join(off, "、")))
+		} else {
+			found = append(found, "防火墙规则已添加，但本机仍然连得上公网地址，"+
+				"请检查是否有安全软件接管或覆盖了防火墙")
+		}
+	}
+
+	if len(found) == 0 {
+		return
+	}
+	g.leak = strings.Join(found, "；")
+	g.d.logf("警告：外网封锁可能无效 —— %s", g.leak)
+	g.d.emit(protocol.Event{
+		Type:       protocol.EvGuardIneffective,
+		Severity:   protocol.SevAlert,
+		ClientTime: g.d.now().UnixMilli(),
+		Payload:    map[string]any{"reason": g.leak},
+	})
 }
 
 func (g *Guard) holds(usb, net, bootTask bool) bool {
@@ -482,6 +630,7 @@ func (g *Guard) releaseLocked(reason string) error {
 	g.applied = nil
 	g.lastErr = ""
 	g.lastEmitted = ""
+	g.leak = ""
 	g.d.logf("已解除考场管控：%s", reason)
 	g.d.emit(protocol.Event{
 		Type:       protocol.EvGuardReleased,

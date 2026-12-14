@@ -328,7 +328,9 @@ const ENFORCE_FIELDS = [
   ['block_usb_storage', '禁用 U 盘存储',
     '考试期间停止加载 USB 存储驱动。已经插着的 U 盘不会被弹出（驱动已加载），拔掉后才无法再用。'],
   ['block_internet', '禁止访问外网',
-    '只封锁公网地址；局域网全部放通，判题服务端、极域、文件共享照常可用。'],
+    '只封锁公网地址；局域网全部放通，判题服务端、极域、文件共享照常可用。' +
+    '也正因为放通局域网，如果机房是经局域网里的代理服务器上网的，这一项拦不住它——' +
+    '客户端会自己检查并在「管控」列报「外网未拦住」。'],
 ];
 
 const MONITOR_FIELDS = [
@@ -434,6 +436,10 @@ function openPolicyEditor(e) {
       '断电重启由开机计划任务恢复；教师可在上方「紧急解除管控」一键解除；' +
       '最后还可在学生机上运行 coderoom-client.exe -restore 手动恢复。' +
       '所有失败路径都是「恢复」，不会把机器锁死。'),
+    el('p', { class: 'muted small' },
+      '学生机加完防火墙规则后会自己验一次公网是否真的连不上了。如果规则加上了却' +
+      '仍然能上网（防火墙被安全软件关掉、或本机走局域网代理），「管控」列会标红' +
+      '「外网未拦住」并写明原因——开考前就能看到，而不是考完才发现。'),
   ], [
     el('button', { onclick: closeModal }, '取消'),
     el('button', {
@@ -782,6 +788,9 @@ const EVENT_LABEL = {
   login_conflict: '同学号异机登录', heartbeat_lost: '客户端失联',
   client_started: '客户端启动', client_exiting: '客户端退出',
   monitor_degraded: '监控项不可用',
+  guard_applied: '已应用管控', guard_released: '已解除管控',
+  guard_failed: '管控失败', guard_unavailable: '无法管控',
+  guard_recovered: '恢复了遗留管控', guard_ineffective: '管控未生效',
 };
 const DRIVE_KIND = {
   removable: '可移动磁盘', cdrom: '光驱', fixed: '固定磁盘',
@@ -822,6 +831,21 @@ function describeEvent(ev) {
       return `机器 ${p.machine || '?'}${p.ip ? ` (${p.ip})` : ''}`;
     case 'client_exiting':
       return '学生正常关闭了客户端';
+    case 'guard_applied':
+      return [p.usb_blocked ? '禁U盘' : null, p.internet_blocked ? '断外网' : null]
+        .filter(Boolean).join(' · ') || '无';
+    case 'guard_released':
+      return p.reason || '';
+    case 'guard_failed':
+      return `${p.stage || '?'}：${p.error || ''}`;
+    case 'guard_unavailable':
+      return p.reason || '该机无法执行管控';
+    // The one event whose text is the whole point: the machine reports itself
+    // as locked and is not, and the reason says what to go and fix.
+    case 'guard_ineffective':
+      return p.reason || '规则已下发但未真正生效';
+    case 'guard_recovered':
+      return `考试「${p.exam_name || '?'}」，被锁 ${secs(p.locked_for_ms)}`;
     default: {
       const keys = Object.keys(p);
       return keys.length ? JSON.stringify(p) : '';
@@ -980,6 +1004,13 @@ function guardCell(x) {
   const parts = [];
   if (g.usb_blocked) parts.push('禁U盘');
   if (g.internet_blocked) parts.push('断外网');
+  // A machine that reports itself locked while the student is still online is
+  // the one state worth interrupting a teacher for: everything else about it
+  // looks exactly like a locked machine, so it has to say so here.
+  if (g.leaking) {
+    return el('span', { class: 'err', title: g.leak_reason || '外网封锁未真正生效' },
+      `${parts.join(' · ')} ⚠ 外网未拦住`);
+  }
   return el('span', { class: 'ok' }, parts.join(' · '));
 }
 

@@ -216,6 +216,20 @@ func TestEmergencyReleaseUnlocksEveryClient(t *testing.T) {
 	}
 }
 
+// readSessions fetches the dashboard rows into a slice of its own. See the
+// comment at its first call site for why sharing one between reads is a trap.
+func readSessions(t *testing.T, h *harness, examID int64) []sessionView {
+	t.Helper()
+	var out []sessionView
+	status, raw := h.do(http.MethodGet,
+		"/api/teacher/exams/"+itoa(examID)+"/sessions", nil, true)
+	h.mustJSON(status, raw, &out)
+	if len(out) == 0 {
+		t.Fatalf("没有取到任何会话: %s", raw)
+	}
+	return out
+}
+
 // What the teacher sees must be what the machine reports, not what the policy
 // asked for. A client that cannot elevate has to be visibly different from one
 // that locked down successfully.
@@ -230,9 +244,11 @@ func TestDashboardShowsWhatIsActuallyEnforced(t *testing.T) {
 		}}, false)
 	h.mustJSON(status, raw, nil)
 
-	var views []sessionView
-	status, raw = h.do(http.MethodGet, "/api/teacher/exams/"+itoa(examID)+"/sessions", nil, true)
-	h.mustJSON(status, raw, &views)
+	// A fresh slice for every read: json.Unmarshal decodes into the elements a
+	// non-empty slice already has, so a field that omitempty leaves out of the
+	// new response keeps its previous value and the test ends up asserting
+	// against data from two requests ago.
+	views := readSessions(t, h, examID)
 	if len(views) != 1 || views[0].Guard == nil {
 		t.Fatalf("guard state not surfaced: %+v", views)
 	}
@@ -245,10 +261,33 @@ func TestDashboardShowsWhatIsActuallyEnforced(t *testing.T) {
 			Supported: true, Active: true, USB: true, Internet: true,
 		}}, false)
 	h.mustJSON(status, raw, nil)
-	status, raw = h.do(http.MethodGet, "/api/teacher/exams/"+itoa(examID)+"/sessions", nil, true)
-	h.mustJSON(status, raw, &views)
+	views = readSessions(t, h, examID)
 	if g := views[0].Guard; g == nil || !g.Active || !g.USB || !g.Internet {
 		t.Errorf("locked machine not shown as locked: %+v", views[0].Guard)
+	}
+	if g := views[0].Guard; g.Leaking {
+		t.Errorf("working lock reported as leaking: %+v", g)
+	}
+
+	// And the state this dashboard column exists for: the machine says it is
+	// locked, and the student is still online. It has to arrive intact rather
+	// than being flattened into "已管控" like any other locked machine.
+	status, raw = h.do(http.MethodPost, "/api/client/heartbeat",
+		protocol.HeartbeatRequest{Guard: &protocol.GuardReport{
+			Supported: true, Active: true, USB: true, Internet: true,
+			Leaking: true, LeakReason: "Windows 防火墙已关闭（专用）",
+		}}, false)
+	h.mustJSON(status, raw, nil)
+	views = readSessions(t, h, examID)
+	g := views[0].Guard
+	if g == nil || !g.Leaking {
+		t.Fatalf("封锁无效的机器在看板上与正常上锁的机器没有区别: %+v", g)
+	}
+	if !strings.Contains(g.LeakReason, "防火墙已关闭") {
+		t.Errorf("原因没有传到教师端: %q", g.LeakReason)
+	}
+	if g.Error != "" {
+		t.Errorf("这不是错误，不该出现在 Error 里: %q", g.Error)
 	}
 }
 

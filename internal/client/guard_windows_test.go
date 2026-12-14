@@ -122,6 +122,11 @@ func TestRealApplyAndRelease(t *testing.T) {
 	original := guardRail(t, enf)
 	g, path, _ := newRealGuard(t, enf)
 
+	// Taken before anything changes, so the assertion after the apply knows
+	// whether this machine had an internet connection to lose.
+	reachableBefore := enf.publicReachable()
+	t.Logf("封锁前能否连通公网: %v", reachableBefore)
+
 	if err := g.Apply(bothBlocked(), someInfo()); err != nil {
 		t.Fatalf("应用管控失败: %v", err)
 	}
@@ -133,6 +138,20 @@ func TestRealApplyAndRelease(t *testing.T) {
 		if !firewallRuleExists(name) {
 			t.Errorf("防火墙规则 %s 不存在（外网并未真的被封锁）", name)
 		}
+	}
+	// "规则存在" and "外网被拦住" are not the same claim, and for a long time
+	// this test only made the first one. A rule with the direction reversed,
+	// an empty address range, or one sitting in a firewall that security
+	// software has switched off all satisfy the check above and stop nothing.
+	// Measuring it is the only way to know.
+	if reachableBefore {
+		if enf.publicReachable() {
+			t.Errorf("规则加上了，公网地址却仍然连得通 —— 封锁没有真正生效。"+
+				"防火墙关闭的配置文件: %v；代理: %q",
+				enf.firewallDisabledProfiles(), enf.proxyInUse())
+		}
+	} else {
+		t.Log("本机在封锁前就连不上公网，无法据此判断封锁是否生效")
 	}
 	if !bothTasksExist() {
 		t.Errorf("恢复任务不完整：开机=%v 每分钟=%v",
@@ -161,6 +180,20 @@ func TestRealApplyAndRelease(t *testing.T) {
 	if _, err := os.Stat(path); err == nil {
 		t.Error("恢复账本残留")
 	}
+	if reachableBefore && !enf.publicReachable() {
+		t.Error("解除后仍然连不上公网 —— 这台机器被留在了断网状态")
+	}
+}
+
+// What the three checks see on this machine, printed rather than asserted:
+// their job is to explain a room, and the useful output is the explanation.
+// Run it on a lab machine where 「已管控」 is reported and students are still
+// online, and it says which of the two causes is in play.
+func TestRealDiagnoseWhyABlockMightNotBite(t *testing.T) {
+	enf := requireEnforceable(t)
+	t.Logf("公网可达: %v", enf.publicReachable())
+	t.Logf("防火墙被关闭的配置文件: %v", enf.firewallDisabledProfiles())
+	t.Logf("会绕过封锁的代理设置: %q", enf.proxyInUse())
 }
 
 // The crash case against real state: a journal and a locked machine, no
