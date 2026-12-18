@@ -427,7 +427,14 @@ func (s *Store) DeleteTemplate(ctx context.Context, id int64) error {
 
 // RerollTemplate changes the seed so the next generation draws differently.
 func (s *Store) RerollTemplate(ctx context.Context, id int64) error {
-	rules, err := json.Marshal(templateRules{SeedNonce: NowMS()})
+	// The nonce has to differ from the last one, and a timestamp does not
+	// guarantee that. Windows' clock ticks about once every 15ms, so two
+	// clicks of 「重新抽题」 inside one tick produced the same nonce, the same
+	// seed and therefore the same paper - a button that visibly did nothing.
+	// Caught on real hardware by a test that re-rolled ten times and got the
+	// same draw every time; on a Mac the same test passes, because the clock
+	// there moves between calls.
+	rules, err := json.Marshal(templateRules{SeedNonce: rand.Int63()})
 	if err != nil {
 		return err
 	}
