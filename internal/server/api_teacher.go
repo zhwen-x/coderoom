@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -379,6 +380,15 @@ func (s *Server) handleSetExamState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, "exam.state", fmt.Sprint(id), map[string]any{"state": body.State})
+	// Ending by hand has to leave the same records behind as ending on the
+	// clock, or 「结束时自动提交」 would quietly mean "only if you let it run
+	// out" - and a teacher ending an exam a minute early is the normal case,
+	// not the exception.
+	if body.State == protocol.ExamStateEnded {
+		if exam, err := s.st.GetExam(r.Context(), id); err == nil {
+			s.onExamEnded(r.Context(), exam)
+		}
+	}
 	s.handleGetExam(w, r)
 }
 
@@ -776,6 +786,19 @@ func (s *Server) handleListStudents(w http.ResponseWriter, r *http.Request) {
 
 // audit records a teacher action. Best-effort: an audit failure must not break
 // the action the teacher asked for.
+// auditSystem records something the server did on its own, with no teacher
+// behind it - an exam that ended on the clock, code submitted by the exam's
+// own rule. Same log as the teacher's actions, and deliberately so: "who did
+// this" is the question the log exists to answer, and 「系统」 is an answer.
+func (s *Server) auditSystem(ctx context.Context, action, target string, payload map[string]any) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	if err := s.st.LogAudit(ctx, "system", action, target, payload); err != nil {
+		s.logger.Printf("audit %s: %v", action, err)
+	}
+}
+
 func (s *Server) audit(r *http.Request, action, target string, payload map[string]any) {
 	if payload == nil {
 		payload = map[string]any{}

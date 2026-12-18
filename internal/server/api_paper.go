@@ -227,7 +227,8 @@ func (s *Server) handlePromoteSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub, err := s.st.PromoteSnapshot(r.Context(), sessionID, body.ProblemID)
+	sub, err := s.st.PromoteSnapshot(r.Context(), sessionID, body.ProblemID,
+		store.PromotedByTeacher)
 	if err != nil {
 		writeError(w, http.StatusConflict, "promote_failed", err.Error())
 		return
@@ -363,10 +364,17 @@ func (s *Server) handleExportCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func promotedNote(sub *store.Submission) string {
-	if sub.PromotedFrom != nil {
-		return "（由教师用定时快照补交）"
+	if sub.PromotedFrom == nil {
+		return ""
 	}
-	return ""
+	// Who decided matters as much as the fact: one is a teacher repairing a
+	// single student's missed hand-in, the other is the exam's own rule
+	// applied to everyone. Both have to be distinguishable from a mark the
+	// student earned by pressing 提交 themselves.
+	if sub.PromotedBy == store.PromotedByAuto {
+		return "（考试结束时自动补交的定时快照）"
+	}
+	return "（由教师用定时快照补交）"
 }
 
 // zipSafe strips characters that Windows refuses in a path. Class names,

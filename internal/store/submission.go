@@ -48,9 +48,12 @@ type Submission struct {
 	CodeHash    string `json:"code_hash"`
 	CodeBytes   int    `json:"code_bytes"`
 	CreatedAt   int64  `json:"created_at"`
-	// PromotedFrom is the snapshot this submission was lifted from when the
-	// teacher repaired a missing hand-in. Nil for a normal submission.
+	// PromotedFrom is the snapshot this submission was lifted from when a
+	// missing hand-in was repaired. Nil for a normal submission, and
+	// PromotedBy says who decided: PromotedByTeacher for a repair made by
+	// hand in 对账, PromotedByAuto for the exam's 「结束时自动提交」 rule.
 	PromotedFrom *int64 `json:"promoted_from"`
+	PromotedBy   string `json:"promoted_by,omitempty"`
 }
 
 // SaveSubmission archives the code to disk and records the row. Every snapshot
@@ -84,11 +87,11 @@ func (s *Store) SaveSubmission(ctx context.Context, sub *Submission, code string
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO submissions(session_id, exam_id, student_no, problem_id,
 			  paper_item_id, language, kind, seq, code_path, code_hash, code_bytes,
-			  created_at, promoted_from)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			  created_at, promoted_from, promoted_by)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			sub.SessionID, sub.ExamID, sub.StudentNo, sub.ProblemID, sub.PaperItemID,
 			sub.Language, sub.Kind, sub.Seq, sub.CodePath, sub.CodeHash,
-			sub.CodeBytes, sub.CreatedAt, sub.PromotedFrom)
+			sub.CodeBytes, sub.CreatedAt, sub.PromotedFrom, sub.PromotedBy)
 		if err != nil {
 			return err
 		}
@@ -147,14 +150,21 @@ func (s *Store) ReadSubmissionCode(sub *Submission) (string, error) {
 	return string(b), err
 }
 
+// Who promoted a snapshot into a submission.
+const (
+	PromotedByTeacher = "teacher"
+	PromotedByAuto    = "auto"
+)
+
 const submissionCols = `id, session_id, exam_id, student_no, problem_id, paper_item_id,
-	language, kind, seq, code_path, code_hash, code_bytes, created_at, promoted_from`
+	language, kind, seq, code_path, code_hash, code_bytes, created_at,
+	promoted_from, promoted_by`
 
 func scanSubmission(sc interface{ Scan(...any) error }) (*Submission, error) {
 	var x Submission
 	err := sc.Scan(&x.ID, &x.SessionID, &x.ExamID, &x.StudentNo, &x.ProblemID,
 		&x.PaperItemID, &x.Language, &x.Kind, &x.Seq, &x.CodePath, &x.CodeHash,
-		&x.CodeBytes, &x.CreatedAt, &x.PromotedFrom)
+		&x.CodeBytes, &x.CreatedAt, &x.PromotedFrom, &x.PromotedBy)
 	if err != nil {
 		return nil, err
 	}
@@ -652,6 +662,11 @@ type SubmissionRow struct {
 	MemoryKB  int    `json:"memory_kb"`
 	TaskState string `json:"task_state"`
 	Promoted  bool   `json:"promoted"`
+	// PromotedBy distinguishes a repair the teacher made by hand from one the
+	// exam's 「结束时自动提交」 rule made for everybody. With that rule on, most
+	// of a class's finals can be promotions, and a list that cannot tell the
+	// two apart cannot answer "did this student hand this in".
+	PromotedBy string `json:"promoted_by,omitempty"`
 }
 
 func (s *Store) ListSubmissionRows(ctx context.Context, examID int64, kind string, limit int) ([]SubmissionRow, error) {
@@ -663,7 +678,7 @@ func (s *Store) ListSubmissionRows(ctx context.Context, examID int64, kind strin
 		       s.code_bytes, s.created_at,
 		       COALESCE(r.verdict,''), COALESCE(r.score,0), COALESCE(r.max_score,0),
 		       COALESCE(r.time_ms,0), COALESCE(r.memory_kb,0), COALESCE(t.state,''),
-		       s.promoted_from IS NOT NULL
+		       s.promoted_from IS NOT NULL, s.promoted_by
 		FROM submissions s
 		JOIN sessions sess ON sess.id = s.session_id
 		LEFT JOIN judge_results r ON r.submission_id = s.id
@@ -688,7 +703,8 @@ func (s *Store) ListSubmissionRows(ctx context.Context, examID int64, kind strin
 		var x SubmissionRow
 		if err := rows.Scan(&x.ID, &x.StudentNo, &x.Name, &x.ProblemID, &x.Language,
 			&x.Kind, &x.Seq, &x.CodeBytes, &x.CreatedAt, &x.Verdict, &x.Score,
-			&x.MaxScore, &x.TimeMS, &x.MemoryKB, &x.TaskState, &x.Promoted); err != nil {
+			&x.MaxScore, &x.TimeMS, &x.MemoryKB, &x.TaskState, &x.Promoted,
+			&x.PromotedBy); err != nil {
 			return nil, err
 		}
 		if x.Verdict == "" {
@@ -732,7 +748,7 @@ func (s *Store) SnapshotTimeline(ctx context.Context, sessionID, problemID int64
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.id, s.student_no, sess.name, s.problem_id, s.language, s.kind, s.seq,
 		       s.code_bytes, s.created_at, '', 0, 0, 0, 0, '',
-		       s.promoted_from IS NOT NULL
+		       s.promoted_from IS NOT NULL, s.promoted_by
 		FROM submissions s
 		JOIN sessions sess ON sess.id = s.session_id
 		WHERE s.session_id=? AND s.problem_id=?
@@ -747,7 +763,8 @@ func (s *Store) SnapshotTimeline(ctx context.Context, sessionID, problemID int64
 		var x SubmissionRow
 		if err := rows.Scan(&x.ID, &x.StudentNo, &x.Name, &x.ProblemID, &x.Language,
 			&x.Kind, &x.Seq, &x.CodeBytes, &x.CreatedAt, &x.Verdict, &x.Score,
-			&x.MaxScore, &x.TimeMS, &x.MemoryKB, &x.TaskState, &x.Promoted); err != nil {
+			&x.MaxScore, &x.TimeMS, &x.MemoryKB, &x.TaskState, &x.Promoted,
+			&x.PromotedBy); err != nil {
 			return nil, err
 		}
 		out = append(out, x)

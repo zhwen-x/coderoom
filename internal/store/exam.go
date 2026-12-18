@@ -11,18 +11,28 @@ import (
 )
 
 type Exam struct {
-	ID              int64           `json:"id"`
-	Name            string          `json:"name"`
-	Type            string          `json:"type"`
-	PaperTemplateID *int64          `json:"paper_template_id"`
-	PerStudentPaper bool            `json:"per_student_paper"`
-	StartAt         *int64          `json:"start_at"`
-	EndAt           *int64          `json:"end_at"`
-	DurationMin     int             `json:"duration_min"`
-	RosterRequired  bool            `json:"roster_required"`
-	Passcode        string          `json:"passcode"`
-	ShowResults     bool            `json:"show_results"`
-	AllowRejudge    bool            `json:"allow_rejudge"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	PaperTemplateID *int64 `json:"paper_template_id"`
+	PerStudentPaper bool   `json:"per_student_paper"`
+	StartAt         *int64 `json:"start_at"`
+	EndAt           *int64 `json:"end_at"`
+	DurationMin     int    `json:"duration_min"`
+	RosterRequired  bool   `json:"roster_required"`
+	Passcode        string `json:"passcode"`
+	ShowResults     bool   `json:"show_results"`
+	AllowRejudge    bool   `json:"allow_rejudge"`
+	// AutoSubmitOnEnd submits each student's last snapshot for them when the
+	// exam ends, for any problem they wrote code in and never submitted.
+	//
+	// Off by default, and that default is the careful one: promoting a draft
+	// turns something the student did not hand in into something they are
+	// graded on, and a draft can just as easily be an attempt they abandoned
+	// on purpose. With it on, every such submission is recorded as promoted
+	// and marked 「自动补交」 wherever a score is shown, so a mark that did
+	// not come from the student pressing 提交 always says so.
+	AutoSubmitOnEnd bool            `json:"auto_submit_on_end"`
 	Policy          protocol.Policy `json:"policy"`
 	PolicyVersion   int             `json:"policy_version"`
 	State           string          `json:"state"`
@@ -157,13 +167,13 @@ func (s *Store) CreateExam(ctx context.Context, e *Exam, items []PaperItemInput)
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO exams(name, type, paper_template_id, per_student_paper,
 			  start_at, end_at, duration_min, roster_required, passcode,
-			  show_results, allow_rejudge, policy_json, policy_version, state,
-			  created_at, updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			  show_results, allow_rejudge, auto_submit_on_end, policy_json,
+			  policy_version, state, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			e.Name, e.Type, e.PaperTemplateID, b2i(e.PerStudentPaper),
 			e.StartAt, e.EndAt, e.DurationMin, b2i(e.RosterRequired), e.Passcode,
-			b2i(e.ShowResults), b2i(e.AllowRejudge), string(policy), e.PolicyVersion,
-			e.State, now, now)
+			b2i(e.ShowResults), b2i(e.AllowRejudge), b2i(e.AutoSubmitOnEnd),
+			string(policy), e.PolicyVersion, e.State, now, now)
 		if err != nil {
 			return err
 		}
@@ -270,15 +280,16 @@ func insertPaperTx(ctx context.Context, tx *sql.Tx, examID int64, templateID *in
 
 const examCols = `id, name, type, paper_template_id, per_student_paper, start_at, end_at,
 	duration_min, roster_required, passcode, show_results, allow_rejudge,
-	policy_json, policy_version, state, created_at, updated_at`
+	auto_submit_on_end, policy_json, policy_version, state, created_at, updated_at`
 
 func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
 	var e Exam
-	var perStudent, roster, show, rejudge int
+	var perStudent, roster, show, rejudge, autoSubmit int
 	var policyJSON string
 	err := sc.Scan(&e.ID, &e.Name, &e.Type, &e.PaperTemplateID, &perStudent,
 		&e.StartAt, &e.EndAt, &e.DurationMin, &roster, &e.Passcode, &show,
-		&rejudge, &policyJSON, &e.PolicyVersion, &e.State, &e.CreatedAt, &e.UpdatedAt)
+		&rejudge, &autoSubmit, &policyJSON, &e.PolicyVersion, &e.State,
+		&e.CreatedAt, &e.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +297,7 @@ func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
 	e.RosterRequired = roster != 0
 	e.ShowResults = show != 0
 	e.AllowRejudge = rejudge != 0
+	e.AutoSubmitOnEnd = autoSubmit != 0
 	// Whether a policy was stored is decided by the column being populated,
 	// never by a field inside it. Keying off Policy.Version would conflate "no
 	// policy saved" with "a policy that happens to carry no version", and a

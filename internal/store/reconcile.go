@@ -259,7 +259,8 @@ func (s *Store) fillSubmissionState(ctx context.Context, sessionID, problemID in
 // records which snapshot the code came from, and the caller writes an audit
 // entry. The gradebook shows such submissions as promoted so a mark is never
 // silently different from what the student actually handed in.
-func (s *Store) PromoteSnapshot(ctx context.Context, sessionID, problemID int64) (*Submission, error) {
+func (s *Store) PromoteSnapshot(ctx context.Context, sessionID, problemID int64,
+	by string) (*Submission, error) {
 	var existing int64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM submissions
@@ -301,6 +302,7 @@ func (s *Store) PromoteSnapshot(ctx context.Context, sessionID, problemID int64)
 		Language:     snap.Language,
 		Kind:         "final",
 		PromotedFrom: &snap.ID,
+		PromotedBy:   by,
 	}
 	if err := s.SaveSubmission(ctx, promoted, code); err != nil {
 		return nil, err

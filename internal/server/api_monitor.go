@@ -90,9 +90,62 @@ func (s *Server) sweepExpiredExams(ctx context.Context) {
 			}
 			for _, e := range ended {
 				s.logger.Printf("考试「%s」(#%d) 已到交卷时间，状态改为已结束", e.Name, e.ID)
+				s.onExamEnded(ctx, e)
 			}
 		}
 	}
+}
+
+// onExamEnded runs the exam's own end-of-exam rule. Called from both paths
+// that can end one - the deadline sweep above and the teacher's 「结束」
+// button - because an exam that ends by the clock and one that ends by hand
+// have to leave the same records behind.
+//
+// Idempotent on purpose: PromoteSnapshot refuses a problem that already has a
+// final submission, so ending an already-ended exam promotes nothing twice.
+func (s *Server) onExamEnded(ctx context.Context, exam *store.Exam) {
+	if !exam.AutoSubmitOnEnd {
+		return
+	}
+	report, err := s.st.Reconcile(ctx, exam.ID)
+	if err != nil {
+		s.logger.Printf("考试「%s」自动补交：读取对账报表失败: %v", exam.Name, err)
+		return
+	}
+	promoted, failed := 0, 0
+	for _, row := range report.Rows {
+		if row.SessionID == 0 {
+			continue // never logged in: there is nothing of theirs to submit
+		}
+		for _, p := range row.Problems {
+			if !p.Recoverable() {
+				continue
+			}
+			sub, err := s.st.PromoteSnapshot(ctx, row.SessionID, p.ProblemID,
+				store.PromotedByAuto)
+			if err != nil {
+				// One student's snapshot failing must not stop the rest: the
+				// whole point is that nobody is left out by accident.
+				s.logger.Printf("考试「%s」自动补交 %s 第 %d 题失败: %v",
+					exam.Name, row.StudentNo, p.Idx, err)
+				failed++
+				continue
+			}
+			if err := s.st.Enqueue(ctx, sub.ID, 5); err != nil {
+				s.logger.Printf("自动补交的提交 %d 入队失败: %v", sub.ID, err)
+			}
+			promoted++
+		}
+	}
+	if promoted == 0 && failed == 0 {
+		s.logger.Printf("考试「%s」结束：没有需要自动补交的代码", exam.Name)
+		return
+	}
+	s.logger.Printf("考试「%s」结束：自动补交 %d 份代码（失败 %d 份），已加入判题队列",
+		exam.Name, promoted, failed)
+	s.auditSystem(ctx, "exam.auto_submit", fmt.Sprint(exam.ID), map[string]any{
+		"exam": exam.Name, "promoted": promoted, "failed": failed,
+	})
 }
 
 // ------------------------------------------------------------------- policy

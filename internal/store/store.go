@@ -120,6 +120,11 @@ var addedColumns = []addedColumn{
 
 	// M5: per-problem tolerance for numeric output.
 	{"problems", "float_eps", "REAL NOT NULL DEFAULT 0"},
+
+	// Auto hand-in: the exam's own rule for submitting unsent code when it
+	// ends, and who a promoted submission was promoted by.
+	{"exams", "auto_submit_on_end", "INTEGER NOT NULL DEFAULT 0"},
+	{"submissions", "promoted_by", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func (s *Store) addColumns() error {

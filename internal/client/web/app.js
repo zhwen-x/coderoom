@@ -201,6 +201,11 @@ function enterLogin() {
   syncPasscode();
   if (st.student_no) $('#in-student-no').value = st.student_no;
   if (st.name) $('#in-name').value = st.name;
+  // Why they are looking at this screen. Without it a student whose exam just
+  // ended sees their work vanish and the login form come back, with nothing
+  // saying their code was sent - which is the moment they would panic.
+  $('#login-err').textContent = st.notice || '';
+  $('#login-err').className = st.notice ? 'muted' : 'err';
   showScreen('login');
 }
 
@@ -209,6 +214,7 @@ $('#btn-login').addEventListener('click', async () => {
   const studentNo = $('#in-student-no').value.trim();
   const name = $('#in-name').value.trim();
   $('#login-err').textContent = '';
+  $('#login-err').className = 'err'; // back to an error style after a notice
   if (!examId) return ($('#login-err').textContent = '请选择考试或练习');
   if (!studentNo || !name) return ($('#login-err').textContent = '请填写学号和姓名');
   try {

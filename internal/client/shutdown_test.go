@@ -19,9 +19,10 @@ import (
 // every event batch the client pushes.
 type fakeServer struct {
 	*httptest.Server
-	mu     sync.Mutex
-	events []protocol.Event
-	block  chan struct{} // when non-nil, /events waits on it
+	mu      sync.Mutex
+	events  []protocol.Event
+	handins int
+	block   chan struct{} // when non-nil, /events waits on it
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -61,6 +62,12 @@ func newFakeServer(t *testing.T) *fakeServer {
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, protocol.Envelope{ServerTime: time.Now().UnixMilli()})
 	})
+	mux.HandleFunc("POST /api/client/handin", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.handins++
+		f.mu.Unlock()
+		writeJSON(w, http.StatusOK, protocol.Envelope{ServerTime: time.Now().UnixMilli()})
+	})
 	// Everything else the client may touch on the way through.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, protocol.Envelope{ServerTime: time.Now().UnixMilli()})
@@ -75,6 +82,12 @@ func (f *fakeServer) received() []protocol.Event {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]protocol.Event(nil), f.events...)
+}
+
+func (f *fakeServer) handinCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.handins
 }
 
 func (f *fakeServer) sawType(typ string) bool {
@@ -253,5 +266,59 @@ func loginVia(t *testing.T, app *App, no string) {
 	app.hLogin(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("login %s: HTTP %d %s", no, w.Code, w.Body.String())
+	}
+}
+
+// When the exam ends the client hands in for the student and gives the machine
+// back to the login screen. Before this it simply sat there: the paper stayed
+// up, the editor still took code that could no longer be submitted, and the
+// machine was left logged in as whoever sat there last.
+func TestExamEndHandsInAndReturnsToLogin(t *testing.T) {
+	srv := newFakeServer(t)
+	app := newTestApp(t, srv.URL[len("http://"):])
+	app.testLogin(t, "2301")
+
+	setState := func(state string) {
+		app.mu.Lock()
+		app.exam.State = state
+		app.mu.Unlock()
+	}
+
+	// While it is running, nothing happens - this runs on every heartbeat.
+	setState(protocol.ExamStateRunning)
+	app.syncExamEnd(context.Background())
+	if !app.snapshotUI().LoggedIn {
+		t.Fatal("考试进行中却把学生登出了")
+	}
+	if n := srv.handinCount(); n != 0 {
+		t.Fatalf("考试进行中就交了 %d 次卷", n)
+	}
+
+	setState(protocol.ExamStateEnded)
+	app.syncExamEnd(context.Background())
+
+	st := app.snapshotUI()
+	if st.LoggedIn {
+		t.Error("考试结束后没有退回登录界面")
+	}
+	if n := srv.handinCount(); n != 1 {
+		t.Errorf("自动交卷调用了 %d 次，应为 1 次", n)
+	}
+	// The student has to be told why their screen just emptied, or the first
+	// thing they do is assume their code is gone.
+	if !strings.Contains(st.Notice, "自动交卷") {
+		t.Errorf("没有告诉学生发生了什么: %q", st.Notice)
+	}
+
+	// Runs on every heartbeat, so it has to be harmless once it has fired.
+	app.syncExamEnd(context.Background())
+	if n := srv.handinCount(); n != 1 {
+		t.Errorf("重复交卷：%d 次", n)
+	}
+
+	// And the next student's login clears the last one's message.
+	app.testLogin(t, "2302")
+	if n := app.snapshotUI().Notice; n != "" {
+		t.Errorf("上一场的提示留在了登录界面: %q", n)
 	}
 }

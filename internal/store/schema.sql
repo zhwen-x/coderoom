@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS exams (
   passcode          TEXT NOT NULL DEFAULT '',
   show_results      INTEGER NOT NULL DEFAULT 1,
   allow_rejudge     INTEGER NOT NULL DEFAULT 1,
+  -- Submit every student's last snapshot for them when the exam ends, for
+  -- problems they wrote code in but never submitted. Off by default: see
+  -- auto_submit_on_end in exam.go for why that default is the careful one.
+  auto_submit_on_end INTEGER NOT NULL DEFAULT 0,
   policy_json       TEXT NOT NULL DEFAULT '{}',
   policy_version    INTEGER NOT NULL DEFAULT 1,
   state             TEXT NOT NULL DEFAULT 'draft',
@@ -155,9 +159,13 @@ CREATE TABLE IF NOT EXISTS submissions (
   code_hash     TEXT NOT NULL,
   code_bytes    INTEGER NOT NULL DEFAULT 0,
   created_at    INTEGER NOT NULL,
-  -- Set when the teacher promoted a timed snapshot into a real submission
-  -- because the student never pressed submit. Points at the snapshot row.
-  promoted_from INTEGER
+  -- Set when a timed snapshot was promoted into a real submission because the
+  -- student never pressed submit. Points at the snapshot row, and promoted_by
+  -- says who decided: 'teacher' for a repair made by hand in 对账, 'auto' for
+  -- the exam's own 「结束时自动提交」 rule. A score that did not come from the
+  -- student pressing 提交 has to say so, and has to say whose rule it was.
+  promoted_from INTEGER,
+  promoted_by   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sub_session ON submissions(session_id, problem_id, kind, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sub_exam    ON submissions(exam_id, kind, id DESC);

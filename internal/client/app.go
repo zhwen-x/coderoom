@@ -48,6 +48,7 @@ type App struct {
 	lastSyncAt     int64
 	lastError      string
 	handedIn       bool
+	notice         string
 	focused        bool
 	foreground     string // live foreground app, from the OS monitor
 
@@ -265,7 +266,12 @@ type uiState struct {
 	LastSyncAt     int64                       `json:"last_sync_at"`
 	LastError      string                      `json:"last_error"`
 	HandedIn       bool                        `json:"handed_in"`
-	Policy         protocol.Policy             `json:"policy"`
+	// Notice is a message for the student about something the client did on
+	// its own - 「考试已结束，已自动交卷」 - shown on the login screen they are
+	// returned to. Reported only while logged out, so it cannot linger in
+	// front of the next student to puzzle over.
+	Notice string          `json:"notice"`
+	Policy protocol.Policy `json:"policy"`
 	// Monitors is the plain-language list of checks in force, shown to the
 	// student. A monitored exam says so: visible rules produce fewer disputes
 	// afterwards, and a hidden check deters nobody.
@@ -311,6 +317,13 @@ func (a *App) snapshotUI() uiState {
 		HandedIn:       a.handedIn,
 		Policy:         a.policy,
 		Monitors:       []string{},
+	}
+	// The notice explains the login screen, so it is reported only while there
+	// is no session. Stated as a rule here rather than cleared on the way into
+	// a session: a second way to log in could forget the clearing, and this
+	// cannot be forgotten.
+	if !a.loggedIn {
+		st.Notice = a.notice
 	}
 	if a.loggedIn {
 		st.Monitors = activeMonitors(a.effectivePolicyLocked())
@@ -494,10 +507,19 @@ func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hLogout(w http.ResponseWriter, r *http.Request) {
-	// Logging out ends this student's exam on this machine, so it ends the
-	// lock too - before the session is dropped, while the reason is still known.
-	if err := a.guard.Release("学生登出"); err != nil {
-		a.logger.Printf("登出时解除管控失败：%v", err)
+	a.endSession("学生登出", "")
+	writeJSON(w, http.StatusOK, a.snapshotUI())
+}
+
+// endSession drops this student's session and everything that hangs off it.
+// Shared by the student pressing 返回 and by the client closing the session
+// itself when the exam ends, so the two cannot drift into leaving different
+// things behind - a lock, a watchdog, or a paper still on screen.
+func (a *App) endSession(reason, notice string) {
+	// The lock goes first, while the reason is still known: a machine must
+	// never be left with no USB and no network because a session ended.
+	if err := a.guard.Release(reason); err != nil {
+		a.logger.Printf("%s时解除管控失败：%v", reason, err)
 	}
 	a.stopWatchdog()
 
@@ -505,11 +527,12 @@ func (a *App) hLogout(w http.ResponseWriter, r *http.Request) {
 	a.loggedIn = false
 	a.paper = nil
 	a.results = nil
+	a.handedIn = false
+	a.notice = notice
 	if a.up != nil {
 		a.up.SetToken("")
 	}
 	a.mu.Unlock()
-	writeJSON(w, http.StatusOK, a.snapshotUI())
 }
 
 // refreshPaper pulls the paper. Statements arrive only once the exam is open;
@@ -720,6 +743,9 @@ func (a *App) Run(ctx context.Context) {
 				a.heartbeat(ctx)
 				a.syncGuard()
 				a.flushEvents(ctx)
+				// Last: it can end the session, and everything above wants a
+				// session that is still logged in.
+				a.syncExamEnd(ctx)
 			}
 			if now.After(nextSnapshot) {
 				nextSnapshot = now.Add(snapEvery)
@@ -899,6 +925,44 @@ func (a *App) syncGuard() {
 		return
 	}
 	a.startWatchdog()
+}
+
+// syncExamEnd closes this student's session once the exam is over: upload what
+// they wrote, hand in for them, and return the machine to the login screen.
+//
+// Before this the client just sat there. The paper stayed on screen, the
+// editor went on accepting code that could no longer be submitted, and the
+// session stayed open in front of a dashboard that had already stopped
+// watching. The machine was also left logged in as whoever sat there last,
+// which is the wrong thing to hand to the next class.
+//
+// The order is the whole content of this function. The last code and the
+// queued events have to reach the server while this session can still
+// authenticate; the hand-in has to be recorded before the token is dropped;
+// and the lock has to come off whatever any of that did - which endSession
+// guarantees, because it is the same path the student's own 返回 takes.
+func (a *App) syncExamEnd(ctx context.Context) {
+	a.mu.RLock()
+	loggedIn, state, up := a.loggedIn, a.exam.State, a.up
+	a.mu.RUnlock()
+	if !loggedIn || up == nil || examUnderway(state) {
+		return
+	}
+
+	a.uploadDirtyDrafts(ctx)
+	a.flushEvents(ctx)
+	notice := "考试已结束，已自动交卷。"
+	if err := up.HandIn(ctx); err != nil {
+		// One line and carry on. The server already knows the exam is over,
+		// and the snapshots it now holds are what 对账 and 「结束时自动提交」
+		// work from - refusing to log out over this would strand the machine
+		// on a finished exam, which is the thing being fixed.
+		a.logger.Printf("考试结束自动交卷失败：%v", err)
+		notice = "考试已结束。自动交卷未能送达服务端，代码已保存在本机。"
+	} else {
+		a.logger.Printf("考试已结束，已自动交卷并返回登录界面")
+	}
+	a.endSession("考试结束", notice)
 }
 
 // startWatchdog launches the process that will unlock this machine if the

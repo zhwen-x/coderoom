@@ -353,7 +353,11 @@ function examControlPanel() {
       }, '删除'),
     ),
     el('p', { class: 'muted' },
-      '发布后学生可登录但看不到题面；开考后才下发题面并开始倒计时。'),
+      '发布后学生可登录但看不到题面；开考后才下发题面并开始倒计时。' +
+      '结束时学生端会自动交卷并退回登录界面。'),
+    el('p', { class: 'muted small' }, e.auto_submit_on_end
+      ? '结束时自动提交未交的代码：开。写了代码但没点提交的题目会用最后一次快照补交并判题，成绩单上标明为自动补交。'
+      : '结束时自动提交未交的代码：关。写了代码却没点提交的学生会列在「对账」里，由教师逐人决定。'),
     examTiming(e),
     policyRow(e),
   );
@@ -607,6 +611,10 @@ async function openExamEditor() {
   const roster = el('input', { type: 'checkbox' });
   const rejudge = el('input', { type: 'checkbox' });
   rejudge.checked = true;
+  // Off by default: promoting a draft turns something a student did not hand
+  // in into something they are graded on, and that has to be a decision the
+  // teacher made rather than one they inherited.
+  const autoSubmit = el('input', { type: 'checkbox' });
 
   // Problems come either from a hand-picked list or from a template. Only a
   // template can produce a different paper per student, because each draw
@@ -660,6 +668,13 @@ async function openExamEditor() {
       el('label', { class: 'row' }, roster, '要求学号姓名与名单匹配'),
       el('label', { class: 'row' }, rejudge, '允许重复提交'),
     ),
+    el('div', {},
+      el('label', { class: 'row' }, autoSubmit, '结束时自动提交未交的代码'),
+      el('div', { class: 'muted small' },
+        '考试结束时，把每个学生「写了代码但没点提交」的题目用他们的最后一次' +
+        '快照补交并判题。成绩单上会标明是自动补交的，不会和学生自己点提交的' +
+        '混为一谈。不勾选则保持原样：在「对账」里逐人决定要不要补交。'),
+    ),
     el('label', {}, '题目来源', source),
     manualWrap,
     templateWrap,
@@ -685,6 +700,7 @@ async function openExamEditor() {
               passcode: passcode.value.trim(),
               roster_required: roster.checked,
               allow_rejudge: rejudge.checked,
+              auto_submit_on_end: autoSubmit.checked,
               show_results: type.value === 'practice',
               state: 'draft',
               paper_template_id: useTemplate ? Number(tplSel.value) : null,
@@ -1373,7 +1389,17 @@ async function viewSubmissions() {
         el('tbody', {}, rows.map((r) => el('tr', {},
           el('td', {}, fmtTime(r.created_at)), el('td', {}, r.student_no), el('td', {}, r.name),
           el('td', {}, '#' + r.problem_id), el('td', {}, r.language),
-          el('td', {}, r.kind === 'final' ? '终稿' : '快照'),
+          el('td', {}, r.kind === 'final' ? '终稿' : '快照',
+            // A promoted final did not come from the student pressing 提交,
+            // and with 「结束时自动提交」 on most of them will be promotions.
+            r.promoted
+              ? el('span', {
+                  class: 'tag',
+                  title: r.promoted_by === 'auto'
+                    ? '考试结束时按设定自动补交的定时快照'
+                    : '教师在「对账」里用定时快照补交',
+                }, r.promoted_by === 'auto' ? '自动补交' : '教师补交')
+              : null),
           el('td', { class: 'num' }, r.seq),
           el('td', {}, verdictBadge(r.verdict)),
           el('td', { class: 'num' }, r.max_score ? `${r.score}/${r.max_score}` : '-'),

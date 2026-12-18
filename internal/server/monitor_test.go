@@ -965,3 +965,109 @@ func TestHeartbeatStillCountsBeforeTheExamStarts(t *testing.T) {
 		t.Errorf("考前登录的学生被当成了失联: %+v", s)
 	}
 }
+
+// 结束时自动提交：由考试自己的设定决定，并且走到哪条结束路径都一样。
+func TestAutoSubmitOnEnd(t *testing.T) {
+	// 「写了代码但忘了点提交」正是 writeSnapshotOnly 造出来的那种局面。
+	seedWritten := func(t *testing.T, h *harness, examID, problemID int64, no string) int64 {
+		t.Helper()
+		return h.writeSnapshotOnly(t, examID, problemID, no, "学生"+no,
+			"int main(){return 0;} // "+no)
+	}
+
+	t.Run("开启时结束考试会补交并判题", func(t *testing.T) {
+		h := newHarness(t)
+		problemID, _ := h.seedExam()
+		var e store.Exam
+		status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+			"name": "自动交卷的考试", "type": "exam", "state": "running",
+			"auto_submit_on_end": true,
+			"items":              []map[string]any{{"problem_id": problemID, "score": 100}},
+		}, true)
+		h.mustJSON(status, raw, &e)
+		if !e.AutoSubmitOnEnd {
+			t.Fatal("设定没有存下来")
+		}
+		seedWritten(t, h, e.ID, problemID, "2301")
+
+		status, raw = h.do(http.MethodPost, "/api/teacher/exams/"+itoa(e.ID)+"/state",
+			map[string]any{"state": protocol.ExamStateEnded}, true)
+		h.mustJSON(status, raw, nil)
+
+		subs, err := h.st.ListSubmissions(context.Background(), e.ID, protocol.KindFinal, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(subs) != 1 {
+			t.Fatalf("应当补交 1 份终稿，实际 %d 份", len(subs))
+		}
+		got := subs[0]
+		if got.PromotedFrom == nil {
+			t.Error("补交的提交没有记录来源快照")
+		}
+		// 必须能和学生自己点提交的区分开，也要能和教师逐人补交的区分开。
+		if got.PromotedBy != store.PromotedByAuto {
+			t.Errorf("promoted_by = %q，应为 %q", got.PromotedBy, store.PromotedByAuto)
+		}
+		if got.CodeBytes == 0 {
+			t.Error("补交的代码是空的")
+		}
+
+		// 再结束一次不应重复补交。
+		status, raw = h.do(http.MethodPost, "/api/teacher/exams/"+itoa(e.ID)+"/state",
+			map[string]any{"state": protocol.ExamStateEnded}, true)
+		h.mustJSON(status, raw, nil)
+		subs, _ = h.st.ListSubmissions(context.Background(), e.ID, protocol.KindFinal, 100)
+		if len(subs) != 1 {
+			t.Errorf("重复结束导致重复补交：%d 份", len(subs))
+		}
+	})
+
+	t.Run("关闭时什么都不交", func(t *testing.T) {
+		h := newHarness(t)
+		problemID, examID := h.seedExam() // 默认不开启
+		seedWritten(t, h, examID, problemID, "2302")
+
+		status, raw := h.do(http.MethodPost, "/api/teacher/exams/"+itoa(examID)+"/state",
+			map[string]any{"state": protocol.ExamStateEnded}, true)
+		h.mustJSON(status, raw, nil)
+
+		subs, err := h.st.ListSubmissions(context.Background(), examID, protocol.KindFinal, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(subs) != 0 {
+			t.Errorf("没开启自动交卷却交了 %d 份", len(subs))
+		}
+	})
+
+	t.Run("到点自动结束时同样会补交", func(t *testing.T) {
+		h := newHarness(t)
+		problemID, _ := h.seedExam()
+		// 交卷时刻还没到，学生才留得下快照；随后把时钟往前拨来触发巡检 ——
+		// EndExpiredExams 收 nowMS 正是为了让测试不必真的等。
+		var e store.Exam
+		status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+			"name": "到点结束", "type": "exam", "state": "running",
+			"start_at": store.NowMS(), "duration_min": 30, "auto_submit_on_end": true,
+			"items": []map[string]any{{"problem_id": problemID, "score": 100}},
+		}, true)
+		h.mustJSON(status, raw, &e)
+		seedWritten(t, h, e.ID, problemID, "2303")
+
+		// 和巡检循环做的事情一样：先结束，再跑结束钩子。
+		ended, err := h.st.EndExpiredExams(context.Background(), store.NowMS()+31*60_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ended) != 1 {
+			t.Fatalf("考试没有被判定为到点: %+v", ended)
+		}
+		h.srv.onExamEnded(context.Background(), ended[0])
+
+		subs, _ := h.st.ListSubmissions(context.Background(), e.ID, protocol.KindFinal, 100)
+		if len(subs) != 1 || subs[0].PromotedBy != store.PromotedByAuto {
+			t.Errorf("到点结束没有触发自动补交: %+v", subs)
+		}
+	})
+}
