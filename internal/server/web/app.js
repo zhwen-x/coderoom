@@ -92,36 +92,56 @@ const verdictBadge = (v) =>
 
 // ------------------------------------------------------------------- modal
 
+// modalHoldsEdits is set when the dialog on screen contains something the
+// teacher has typed into, which decides whether a click on the dark area
+// outside it is allowed to throw the dialog away. See the click handler below.
+let modalHoldsEdits = false;
+
 function showModal(title, bodyNodes, footNodes = []) {
   $('#modal-title').textContent = title;
   const body = $('#modal-body');
   body.replaceChildren(...[bodyNodes].flat().filter(Boolean));
   $('#modal-foot').replaceChildren(...[footNodes].flat().filter(Boolean));
+  // Decided from the content rather than from a flag at each call site: a flag
+  // is something the next dialog can be written without, and the cost of
+  // forgetting it is a teacher losing a problem statement they just typed.
+  modalHoldsEdits = !!body.querySelector(
+    'input:not([type=button]):not([type=submit]), textarea, select');
   $('#modal').hidden = false;
 }
 function closeModal() { $('#modal').hidden = true; }
 $('#modal-close').addEventListener('click', closeModal);
 
-// Clicking the dark area outside the box closes the dialog - but only when the
-// press *started* there. A click event is delivered to the nearest common
-// ancestor of where the pointer went down and where it came up, so selecting a
-// word in a field and releasing a few pixels past its edge used to arrive here
-// with #modal as the target and close the dialog. That cost real work:
-// showModal rebuilds the body from scratch, so a half-written problem went
-// with it. Remembering where the press landed is what tells "clicked outside"
-// apart from "dragged across".
+// Clicking the dark area outside the box.
+//
+// For a dialog that is only showing something - a submission, a replay, the
+// roster - this closes it, which is the convention and costs nothing.
+//
+// For a dialog with fields in it, it does nothing at all. showModal rebuilds
+// the body from scratch, so dismissing 「编辑题目」 or 「测试数据」 discards
+// everything typed into it with no way back, and a stray click next to a wide
+// dialog is an easy thing to do while reaching for a scrollbar. A click on the
+// background is too ambiguous to be worth that: 取消, × and Esc are all right
+// there, and all three say unambiguously what a stray click does not.
+//
+// The pointerdown half is a separate trap, from a bug before this one: a click
+// event is delivered to the nearest common ancestor of where the pointer went
+// down and where it came up, so selecting a word in a field and releasing a
+// few pixels past its edge arrives here with #modal as the target.
 let modalPressOutside = false;
 $('#modal').addEventListener('pointerdown', (e) => {
   modalPressOutside = e.target.id === 'modal';
 });
 $('#modal').addEventListener('click', (e) => {
+  if (modalHoldsEdits) return;
   if (modalPressOutside && e.target.id === 'modal') closeModal();
 });
 document.addEventListener('keydown', (e) => {
-  // isComposing guards the same loss from the keyboard side: with a Chinese
-  // IME, Escape while the candidate list is open means "drop that word", and
-  // the first wrong candidate while typing a problem statement would otherwise
-  // take the whole dialog with it.
+  // Esc stays a way out even for a form: it is a deliberate keystroke, not
+  // something a slipped mouse produces. isComposing is the exception - with a
+  // Chinese IME, Escape while the candidate list is open means "drop that
+  // word", and the first wrong candidate while typing a problem statement
+  // would otherwise take the whole dialog with it.
   if (e.key === 'Escape' && !e.isComposing) closeModal();
 });
 
