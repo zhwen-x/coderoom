@@ -244,6 +244,14 @@ function render() {
 
 function setMain(...nodes) { $('#view').replaceChildren(...nodes.flat().filter(Boolean)); }
 
+// examUnderwayNow reports whether the selected exam is still one that is being
+// invigilated. Same boundary the client and the server use: published or
+// running means the dashboard is live, anything else means it is a record.
+function examUnderwayNow() {
+  const e = S.exams.find((x) => x.id === S.examId);
+  return !!e && (e.state === 'published' || e.state === 'running');
+}
+
 function examContext() {
   const e = S.exams.find((x) => x.id === S.examId);
   $('#ctx').textContent = e
@@ -1021,10 +1029,19 @@ function viewMonitor() {
   const renderSessions = (sessions) => {
     const online = sessions.filter((x) => x.online).length;
     const alerts = sessions.filter((x) => (x.events || {}).alert > 0).length;
+    // Once the exam is over the clients of students still sitting there go on
+    // running, but nothing is being recorded any more: the server stops taking
+    // their heartbeats as invigilation and the clients stop monitoring. Shown
+    // with the live layout this reads as a catastrophe - after 45 seconds the
+    // whole class turns red with 失联 - so the finished case gets its own
+    // wording and the 最后心跳 column goes back to being a timestamp.
+    const live = examUnderwayNow();
     setKids(sessionsBox,
       el('div', { class: 'row' },
-        el('h2', {}, '在线学生'),
-        el('span', { class: 'muted' }, `${online} / ${sessions.length} 在线`),
+        el('h2', {}, live ? '在线学生' : '本场学生'),
+        live
+          ? el('span', { class: 'muted' }, `${online} / ${sessions.length} 在线`)
+          : el('span', { class: 'muted' }, `${sessions.length} 人 · 本场已结束，监考已停止`),
         alerts ? el('span', { class: 'err' }, `${alerts} 人有告警`) : null),
       sessions.length ? el('div', { class: 'scroll' }, el('table', {},
         el('thead', {}, el('tr', {},
@@ -1039,16 +1056,18 @@ function viewMonitor() {
           title: '点击只看这名学生的事件',
         },
           el('td', {}, el('span', {
-            class: `dot ${x.online ? 'on' : 'off'}`,
-            title: x.online ? '在线' : `失联 ${fmtDur(x.silent_for_ms)}`,
+            class: `dot ${!live ? 'off' : (x.online ? 'on' : 'off')}`,
+            title: !live ? '考试已结束' : (x.online ? '在线' : `失联 ${fmtDur(x.silent_for_ms)}`),
           })),
           el('td', {}, x.student_no), el('td', {}, x.name), el('td', {}, x.class || '-'),
           el('td', {}, x.machine_name || '-'),
           el('td', {}, foregroundCell(x)),
           el('td', {}, guardCell(x)),
           el('td', {}, tallyCell(x.events)),
-          el('td', {}, x.online ? '正常'
-            : el('span', { class: 'warn' }, `失联 ${fmtDur(x.silent_for_ms)}`)),
+          el('td', {}, !live
+            ? el('span', { class: 'muted' }, fmtTime(x.last_heartbeat_at))
+            : (x.online ? '正常'
+              : el('span', { class: 'warn' }, `失联 ${fmtDur(x.silent_for_ms)}`))),
           el('td', {}, x.submitted_at ? fmtTime(x.submitted_at) : '-'),
         )))))
         : el('div', { class: 'empty' }, '还没有学生登录。'));

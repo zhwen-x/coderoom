@@ -1,6 +1,8 @@
 package client
 
 import (
+	"io"
+	"log"
 	"testing"
 	"time"
 
@@ -430,5 +432,65 @@ func TestActiveMonitorsDescribesThePolicy(t *testing.T) {
 	}
 	if n := len(activeMonitors(protocol.Policy{})); n != 0 {
 		t.Errorf("an all-off policy must describe nothing, got %d entries", n)
+	}
+}
+
+// ---------------------------------------------- 考试结束后不再记录 (M3 补)
+
+// Monitoring has to stop when the exam does. Students stay logged in after an
+// exam ends - reading their results, or just not having closed the window -
+// and until this gate existed the four checks kept polling, kept queueing
+// events, and kept the teacher's dashboard looking like a room still being
+// watched. Enforcement stopped at this boundary from the day it was written;
+// monitoring did not, and nobody noticed until a 最后心跳 column went on
+// ticking after an exam was over.
+func TestMonitoringStopsWhenTheExamIsOver(t *testing.T) {
+	app, err := NewApp(t.TempDir(), 0, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := protocol.DefaultPolicyFor(protocol.ExamTypeExam)
+	full.MonitorForeground = true
+	full.MonitorUSB = true
+
+	app.mu.Lock()
+	app.loggedIn = true
+	app.policy = full
+	app.mu.Unlock()
+
+	for _, tc := range []struct {
+		state   string
+		watched bool
+	}{
+		{protocol.ExamStatePublished, true}, // logged in, waiting for 开考
+		{protocol.ExamStateRunning, true},
+		{protocol.ExamStateEnded, false},
+		{protocol.ExamStateJudging, false},
+		{protocol.ExamStateGraded, false},
+	} {
+		app.mu.Lock()
+		app.exam.State = tc.state
+		app.mu.Unlock()
+
+		p := app.effectivePolicy()
+		watched := p.MonitorForeground || p.MonitorUSB ||
+			p.MonitorProcess || p.MonitorNetwork || p.MonitorPaste
+		if watched != tc.watched {
+			t.Errorf("考试状态 %q：监控 %v，应为 %v", tc.state, watched, tc.watched)
+		}
+		// And the badge the student sees has to agree with it, or the client
+		// claims 「监考中」 while recording nothing (or the reverse).
+		if shown := len(activeMonitors(p)) > 0; shown != tc.watched {
+			t.Errorf("考试状态 %q：学生端显示监考中 %v，应为 %v", tc.state, shown, tc.watched)
+		}
+	}
+
+	// Logged out is the other half of the same gate.
+	app.mu.Lock()
+	app.loggedIn = false
+	app.exam.State = protocol.ExamStateRunning
+	app.mu.Unlock()
+	if p := app.effectivePolicy(); p.MonitorForeground {
+		t.Error("未登录时仍在监控")
 	}
 }

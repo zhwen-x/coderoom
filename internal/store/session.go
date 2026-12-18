@@ -265,13 +265,35 @@ func (s *Store) ListSessions(ctx context.Context, examID int64) ([]*Session, err
 // again if it goes away a second time.
 func (s *Store) Heartbeat(ctx context.Context, sessionID int64) error {
 	_, err := s.exec(ctx,
-		`UPDATE sessions SET last_heartbeat_at=?, offline_alerted=0 WHERE id=?`,
-		NowMS(), sessionID)
+		`UPDATE sessions SET last_heartbeat_at=?, offline_alerted=0
+		 WHERE id=? AND `+examStillOpen, NowMS(), sessionID,
+		protocol.ExamStatePublished, protocol.ExamStateRunning)
 	return err
 }
 
+// examStillOpen limits every liveness update to an exam that has not finished.
+//
+// Students stay logged in after an exam ends - they are reading their results,
+// or simply have not closed the window - and their clients go on beating every
+// ten seconds. Recording those beats made a finished exam look like one still
+// being invigilated: 最后心跳 ticked over on the dashboard of an exam that was
+// over an hour ago, which invites a teacher to keep watching a page that is no
+// longer watching anything.
+//
+// Published counts as open: before 开考 the teacher is watching that same page
+// to see who has logged in, and freezing it then would be its own kind of lie.
+const examStillOpen = `EXISTS (
+	SELECT 1 FROM exams e WHERE e.id = sessions.exam_id AND e.state IN (?, ?))`
+
 // RecordClientState is the heartbeat plus what the client reported about the
 // student's screen and about the controls it is enforcing.
+//
+// Split in two on purpose. The heartbeat, the focus flag and the foreground
+// program are invigilation state and stop being recorded when the exam does -
+// see examStillOpen. What the machine reports about its own locks does not:
+// a student machine whose USB and network have not been given back yet is
+// something a teacher has to be able to watch change, and an exam being over
+// is exactly when they would be looking.
 func (s *Store) RecordClientState(ctx context.Context, sessionID int64,
 	focused bool, foreground string, guard *protocol.GuardReport) error {
 	blob := "{}"
@@ -280,10 +302,16 @@ func (s *Store) RecordClientState(ctx context.Context, sessionID int64,
 			blob = string(raw)
 		}
 	}
+	if _, err := s.exec(ctx,
+		`UPDATE sessions SET guard_json=? WHERE id=?`, blob, sessionID); err != nil {
+		return err
+	}
 	_, err := s.exec(ctx, `
 		UPDATE sessions SET last_heartbeat_at=?, offline_alerted=0,
-		  focused=?, foreground=?, guard_json=? WHERE id=?`,
-		NowMS(), b2i(focused), foreground, blob, sessionID)
+		  focused=?, foreground=?
+		WHERE id=? AND `+examStillOpen,
+		NowMS(), b2i(focused), foreground, sessionID,
+		protocol.ExamStatePublished, protocol.ExamStateRunning)
 	return err
 }
 

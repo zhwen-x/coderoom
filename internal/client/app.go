@@ -78,17 +78,19 @@ func NewApp(dataDir string, discoveryPort int, logger *log.Logger) (*App, error)
 	}
 	a.mon = newMonitor(monitorDeps{
 		probe: newSysProbe(),
-		// Monitoring is scoped to a logged-in session. Before login there is
-		// no student to attribute an event to, and no policy that a teacher
-		// chose - so the monitor is handed an empty policy and does nothing.
-		policy: func() protocol.Policy {
-			a.mu.RLock()
-			defer a.mu.RUnlock()
-			if !a.loggedIn {
-				return protocol.Policy{}
-			}
-			return a.policy
-		},
+		// Monitoring is scoped to a logged-in session in an exam that has not
+		// finished. Before login there is no student to attribute an event to
+		// and no policy a teacher chose; after the exam ends there is nothing
+		// left to protect, and a student sitting in front of their results is
+		// not someone whose foreground window anyone should still be writing
+		// down. Enforcement has always stopped at exactly this boundary (see
+		// syncGuard) - monitoring went on recording, which is the half nobody
+		// noticed until a dashboard kept ticking after an exam was over.
+		//
+		// An empty policy rather than a stopped goroutine: every check reads
+		// the policy on each tick, so this turns them all off in one place and
+		// lets them come back if the teacher puts the exam back to 进行中.
+		policy:        a.effectivePolicy,
 		emit:          local.QueueEvent,
 		setForeground: a.noteForeground,
 		serverHost: func() string {
@@ -121,6 +123,31 @@ func (a *App) noteForeground(name string) {
 	a.mu.Lock()
 	a.foreground = name
 	a.mu.Unlock()
+}
+
+// examUnderway reports whether an exam is in a state where monitoring still
+// has a subject. Published counts: students log in and wait, and what they do
+// while waiting is squarely within the exam.
+func examUnderway(state string) bool {
+	return state == protocol.ExamStatePublished || state == protocol.ExamStateRunning
+}
+
+// effectivePolicy is the policy as it applies right now: what the teacher
+// chose while the exam is underway, and nothing at all otherwise. Every
+// consumer goes through it so that "monitoring has stopped" cannot be true in
+// one place and false in another - the student's 「监考中」 badge saying one
+// thing while events are still being queued would be worse than either.
+func (a *App) effectivePolicy() protocol.Policy {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.effectivePolicyLocked()
+}
+
+func (a *App) effectivePolicyLocked() protocol.Policy {
+	if !a.loggedIn || !examUnderway(a.exam.State) {
+		return protocol.Policy{}
+	}
+	return a.policy
 }
 
 // osForegroundActive reports whether the OS-level foreground monitor is doing
@@ -286,7 +313,7 @@ func (a *App) snapshotUI() uiState {
 		Monitors:       []string{},
 	}
 	if a.loggedIn {
-		st.Monitors = activeMonitors(a.policy)
+		st.Monitors = activeMonitors(a.effectivePolicyLocked())
 	}
 	st.Guard = a.guard.Status()
 	if a.up != nil {
@@ -620,7 +647,7 @@ func (a *App) hFocus(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	was := a.focused
 	a.focused = body.Focused
-	monitor := a.policy.MonitorForeground
+	monitor := a.effectivePolicyLocked().MonitorForeground
 	a.mu.Unlock()
 
 	// Losing focus means another window came forward. Reported only when the

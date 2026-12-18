@@ -883,3 +883,85 @@ func TestExamsWithoutADeadlineAreLeftAlone(t *testing.T) {
 		t.Errorf("不限时的考试状态变成了 %q", got.State)
 	}
 }
+
+// The symptom that started this: an exam ends, and 最后心跳 on the dashboard
+// goes on ticking because the clients of students still sitting there keep
+// beating every ten seconds. A page that keeps moving says it is still
+// watching something, and this one is not.
+func TestHeartbeatStopsCountingWhenTheExamIsOver(t *testing.T) {
+	h := newHarness(t)
+	_, examID := h.seedExam()
+	h.login(examID, "2023", "张三", "")
+
+	beat := func(fg string, guard *protocol.GuardReport) {
+		status, raw := h.do(http.MethodPost, "/api/client/heartbeat",
+			protocol.HeartbeatRequest{Focused: true, Foreground: fg, Guard: guard}, false)
+		h.mustJSON(status, raw, nil)
+	}
+
+	beat("devenv.exe", &protocol.GuardReport{Supported: true, Active: true, USB: true})
+	during := readSessions(t, h, examID)[0]
+	if during.LastHeartbeatAt == 0 {
+		t.Fatal("考试进行中的心跳没有记下来")
+	}
+
+	// End it, then let the client beat again the way a real one would.
+	status, raw := h.do(http.MethodPost, "/api/teacher/exams/"+itoa(examID)+"/state",
+		map[string]any{"state": protocol.ExamStateEnded}, true)
+	h.mustJSON(status, raw, nil)
+
+	time.Sleep(5 * time.Millisecond) // so a recorded beat would have a later stamp
+	beat("chrome.exe", &protocol.GuardReport{Supported: true, Active: false})
+
+	after := readSessions(t, h, examID)[0]
+	if after.LastHeartbeatAt != during.LastHeartbeatAt {
+		t.Errorf("考试结束后心跳仍在更新：%d -> %d", during.LastHeartbeatAt, after.LastHeartbeatAt)
+	}
+	if after.Foreground != "devenv.exe" {
+		t.Errorf("考试结束后仍在记录前台窗口：%q", after.Foreground)
+	}
+	// The one thing that must keep updating: whether the machine has given
+	// the student their USB and network back. An exam being over is exactly
+	// when a teacher would be looking at that column.
+	if after.Guard == nil || after.Guard.Active {
+		t.Errorf("机器解除管控的事实没有被记录下来：%+v", after.Guard)
+	}
+
+	// An event arriving late - a client that was offline during the exam and
+	// flushed its queue afterwards - still has to be accepted and recorded,
+	// and still must not revive the session.
+	status, raw = h.do(http.MethodPost, "/api/client/events", protocol.EventsRequest{
+		Events: []protocol.Event{{Type: protocol.EvUSBInserted, Severity: protocol.SevWarn,
+			ClientTime: during.LastHeartbeatAt}},
+	}, false)
+	h.mustJSON(status, raw, nil)
+
+	late := readSessions(t, h, examID)[0]
+	if late.LastHeartbeatAt != during.LastHeartbeatAt {
+		t.Errorf("补报事件把会话重新算作在线：%d -> %d",
+			during.LastHeartbeatAt, late.LastHeartbeatAt)
+	}
+	if late.Events.Warn == 0 {
+		t.Error("补报的事件没有被记录")
+	}
+}
+
+// Before 开考 the teacher watches the same page to see who has logged in, so a
+// published exam has to keep counting heartbeats.
+func TestHeartbeatStillCountsBeforeTheExamStarts(t *testing.T) {
+	h := newHarness(t)
+	_, examID := h.seedExam()
+	status, raw := h.do(http.MethodPost, "/api/teacher/exams/"+itoa(examID)+"/state",
+		map[string]any{"state": protocol.ExamStatePublished}, true)
+	h.mustJSON(status, raw, nil)
+	h.login(examID, "2023", "张三", "")
+
+	status, raw = h.do(http.MethodPost, "/api/client/heartbeat",
+		protocol.HeartbeatRequest{Focused: true, Foreground: "coderoom-client.exe"}, false)
+	h.mustJSON(status, raw, nil)
+
+	s := readSessions(t, h, examID)[0]
+	if s.LastHeartbeatAt == 0 || !s.Online {
+		t.Errorf("考前登录的学生被当成了失联: %+v", s)
+	}
+}
