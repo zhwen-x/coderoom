@@ -276,7 +276,7 @@ func (s *Store) ReplaceTestcases(ctx context.Context, problemID int64, cases []T
 			_, err := tx.ExecContext(ctx, `
 				INSERT INTO testcases(problem_id, idx, input_path, output_path, score, is_sample)
 				VALUES(?,?,?,?,?,?)`,
-				problemID, i+1, f.in, f.out, f.score, sample)
+				problemID, i+1, s.relPath(f.in), s.relPath(f.out), f.score, sample)
 			if err != nil {
 				return err
 			}
@@ -302,6 +302,10 @@ func (s *Store) ListTestcases(ctx context.Context, problemID int64) ([]Testcase,
 			&t.OutputPath, &t.Score, &sample); err != nil {
 			return nil, err
 		}
+		// Resolved here so everything downstream - the judge, the teacher's
+		// test-data view - keeps receiving a path it can simply open.
+		t.InputPath = s.absPath(t.InputPath)
+		t.OutputPath = s.absPath(t.OutputPath)
 		t.IsSample = sample != 0
 		out = append(out, t)
 	}

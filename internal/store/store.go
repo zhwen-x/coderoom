@@ -16,8 +16,10 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,6 +68,12 @@ func Open(dataDir string) (*Store, error) {
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// After the schema, before anything reads a path: a data directory copied
+	// from another machine is repaired here or not at all.
+	if err := s.repairPaths(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("repair stored paths: %w", err)
 	}
 	return s, nil
 }
@@ -186,6 +194,152 @@ func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	return s.db.ExecContext(ctx, query, args...)
+}
+
+// repairPaths rewrites paths left behind by builds that stored them absolute.
+//
+// This is what makes an existing data directory survive being copied: the rows
+// name a folder that does not exist on this machine, but the part that matters
+// - submissions/<exam>/<student>/<problem>/<file> - is still in there, and the
+// files are still sitting at exactly that place under the new data directory.
+// So the prefix is thrown away and the tail kept.
+//
+// Deliberately conservative. A path that is already relative is left alone, so
+// this is idempotent; one with no recognisable tail is left alone too, because
+// a wrong guess would point at nothing and lose the only record of where the
+// file came from. It runs at startup, where a few hundred UPDATEs cost
+// milliseconds.
+func (s *Store) repairPaths() error {
+	for _, c := range []struct{ table, column, marker string }{
+		{"submissions", "code_path", "submissions"},
+		{"testcases", "input_path", "problems"},
+		{"testcases", "output_path", "problems"},
+	} {
+		rows, err := s.db.Query(
+			`SELECT rowid, ` + c.column + ` FROM ` + c.table)
+		if err != nil {
+			return err
+		}
+		type fix struct {
+			rowid int64
+			path  string
+		}
+		var fixes []fix
+		for rows.Next() {
+			var id int64
+			var p string
+			if err := rows.Scan(&id, &p); err != nil {
+				rows.Close()
+				return err
+			}
+			if rel, ok := tailFrom(p, c.marker); ok {
+				fixes = append(fixes, fix{id, rel})
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, f := range fixes {
+			if _, err := s.db.Exec(
+				`UPDATE `+c.table+` SET `+c.column+`=? WHERE rowid=?`,
+				f.path, f.rowid); err != nil {
+				return err
+			}
+		}
+		if len(fixes) > 0 {
+			log.Printf("数据目录路径修复：%s.%s 有 %d 行是旧版写入的绝对路径，已改为相对路径",
+				c.table, c.column, len(fixes))
+		}
+	}
+	return nil
+}
+
+// tailFrom finds the part of an old absolute path that is still meaningful
+// under a new data directory: everything from the last marker segment on.
+// Reports false when the path needs no repair or cannot be recognised.
+//
+// The *last* occurrence, because a data directory may itself sit inside a
+// folder of the same name - D:\submissions\coderoom-data\submissions\... is
+// not a contrivance, it is what happens when someone tidies up.
+func tailFrom(stored, marker string) (string, bool) {
+	if stored == "" {
+		return "", false
+	}
+	parts := strings.Split(strings.ReplaceAll(stored, `\`, "/"), "/")
+	if parts[0] == marker {
+		return "", false // already in stored form: nothing to do
+	}
+	// Deliberately not asking "is this absolute": filepath.IsAbs answers that
+	// about the platform running now, not the one that wrote the row, so a
+	// Unix path read on Windows would be called relative and left broken.
+	// Whether the path starts with the marker is the same question, and it has
+	// the same answer everywhere.
+	for i := len(parts) - 1; i > 0; i-- {
+		if parts[i] == marker {
+			return strings.Join(parts[i:], "/"), true
+		}
+	}
+	return "", false
+}
+
+// Paths to files under the data directory are stored in the database relative
+// to that directory, and resolved back to absolute on the way out.
+//
+// They used to be stored absolute, which quietly tied a data directory to the
+// machine and folder it was created in. Copy 考场数据 to another teacher's PC -
+// or just move the folder - and the database still pointed at the old
+// location: 考试、题库、成绩 all looked fine, because those live in the
+// database, while every path to a *file* broke at once. Submitted code could
+// not be opened, 查重 and 回放 had nothing to read, and re-judging would have
+// failed on missing test data.
+//
+// relPath stores, absPath reads. Slashes are normalised on the way in so a
+// database written on Windows can be read on anything.
+
+func (s *Store) relPath(abs string) string {
+	rel, err := filepath.Rel(s.dataDir, abs)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		// Outside the data directory: not ours to make relative, and storing
+		// it as-is is more honest than storing something wrong.
+		return abs
+	}
+	return filepath.ToSlash(rel)
+}
+
+// absPath turns a stored path back into one that can be opened. A stored
+// absolute path is from before this change, or from outside the data
+// directory, and is handed back unchanged - repairPaths rewrites the ones it
+// can recognise at startup.
+func (s *Store) absPath(stored string) string {
+	if stored == "" {
+		return ""
+	}
+	if looksAbsolute(stored) {
+		return stored
+	}
+	return filepath.Join(s.dataDir, filepath.FromSlash(stored))
+}
+
+// looksAbsolute answers "was this written as an absolute path", for any
+// platform rather than only the one running now.
+//
+// filepath.IsAbs alone gets this wrong in both directions: on Windows it calls
+// "/srv/coderoom-data/..." relative, and everywhere else it calls
+// "D:\\lab\\coderoom-data\\..." relative. Either mistake ends with this
+// machine's data directory glued onto the front of a path from another one.
+func looksAbsolute(p string) bool {
+	switch {
+	case p == "":
+		return false
+	case filepath.IsAbs(p):
+		return true
+	case strings.HasPrefix(p, "/"), strings.HasPrefix(p, `\\`):
+		return true // Unix root, or a UNC share
+	default:
+		return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+			((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'))
+	}
 }
 
 // ProblemDir is where a problem's test data lives.

@@ -2,10 +2,16 @@ package store
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"coderoom/internal/protocol"
 )
+
+// itoa keeps the hand-built legacy paths in the tests below readable.
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -400,6 +406,241 @@ func TestSanitizeRejectsPathTraversal(t *testing.T) {
 		}
 		if got == "" {
 			t.Errorf("sanitize(%q) returned empty", in)
+		}
+	}
+}
+
+// ------------------------------------------------- 数据目录被搬走以后 (路径)
+
+// copyTree duplicates a data directory the way a teacher copies 考场数据 to
+// another machine: same contents, different absolute path.
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The bug this exists for: 考试、题库、成绩 all survived a move because they
+// live in the database, while every path to a *file* broke - submitted code
+// could not be opened, 查重 and 回放 had nothing to read, and a re-judge would
+// have failed on missing test data.
+func TestDataDirSurvivesBeingMoved(t *testing.T) {
+	ctx := context.Background()
+	first := t.TempDir()
+
+	st, err := Open(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
+		Languages: []string{"cpp"}}
+	if _, err := st.CreateProblem(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceTestcases(ctx, p.ID, []TestcaseInput{
+		{Input: "1 2\n", Output: "3\n", Score: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exam := &Exam{Name: "期末", Type: "exam", State: "running"}
+	if err := st.CreateExam(ctx, exam, []PaperItemInput{{ProblemID: p.ID, Score: 100}}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.Login(ctx, &Session{ExamID: exam.ID, StudentNo: "2301", Name: "张三"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const code = "int main(){return 0;}"
+	sub := &Submission{SessionID: res.Session.ID, ExamID: exam.ID, StudentNo: "2301",
+		ProblemID: p.ID, Language: "cpp", Kind: "final"}
+	if err := st.SaveSubmission(ctx, sub, code); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Move it: same bytes, new absolute path, old one gone.
+	second := t.TempDir()
+	copyTree(t, first, second)
+	if err := os.RemoveAll(first); err != nil {
+		t.Fatal(err)
+	}
+
+	moved, err := Open(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer moved.Close()
+
+	got, err := moved.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := moved.ReadSubmissionCode(got)
+	if err != nil {
+		t.Fatalf("搬到新目录后读不到提交的代码: %v", err)
+	}
+	if read != code {
+		t.Errorf("读到的代码不对: %q", read)
+	}
+	// 查重与回放走的是同一条读取路径，但它们是按会话查的，一并确认。
+	drafts, err := moved.LatestDrafts(ctx, res.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drafts) != 1 || drafts[0].Code != code {
+		t.Errorf("搬家后草稿读不回来: %+v", drafts)
+	}
+	// 判题要用的测试数据同样不能断。
+	cases, err := moved.ListTestcases(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) != 1 {
+		t.Fatalf("测试数据丢了: %+v", cases)
+	}
+	if b, err := os.ReadFile(cases[0].InputPath); err != nil || string(b) != "1 2\n" {
+		t.Errorf("搬家后打不开测试数据 %q: %v", cases[0].InputPath, err)
+	}
+	// 存进库里的应当是相对路径，否则下一次搬家又会断。
+	var stored string
+	if err := moved.db.QueryRow(
+		`SELECT code_path FROM submissions WHERE id=?`, sub.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.IsAbs(stored) {
+		t.Errorf("库里存的仍是绝对路径: %q", stored)
+	}
+}
+
+// A database written by a build that stored absolute paths has to be repaired
+// on open, including one written on Windows and opened somewhere else.
+func TestRepairsAbsolutePathsFromOlderBuilds(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
+		Languages: []string{"cpp"}}
+	if _, err := st.CreateProblem(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceTestcases(ctx, p.ID, []TestcaseInput{{Input: "1\n", Output: "1\n"}}); err != nil {
+		t.Fatal(err)
+	}
+	exam := &Exam{Name: "期末", Type: "exam", State: "running"}
+	if err := st.CreateExam(ctx, exam, []PaperItemInput{{ProblemID: p.ID, Score: 100}}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.Login(ctx, &Session{ExamID: exam.ID, StudentNo: "2301", Name: "张三"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const code = "int main(){}"
+	sub := &Submission{SessionID: res.Session.ID, ExamID: exam.ID, StudentNo: "2301",
+		ProblemID: p.ID, Language: "cpp", Kind: "final"}
+	if err := st.SaveSubmission(ctx, sub, code); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put the rows back the way the old build wrote them: a Windows absolute
+	// path under a data directory that does not exist here.
+	if _, err := st.db.Exec(`UPDATE submissions SET code_path=?`,
+		`D:\机房\coderoom-data\submissions\`+itoa(exam.ID)+`\2301\`+
+			itoa(p.ID)+`\final-001.cpp`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE testcases SET input_path=?, output_path=?`,
+		`D:\机房\coderoom-data\problems\`+itoa(p.ID)+`\1.in`,
+		`D:\机房\coderoom-data\problems\`+itoa(p.ID)+`\1.out`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	repaired, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repaired.Close()
+
+	got, err := repaired.GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read, err := repaired.ReadSubmissionCode(got); err != nil || read != code {
+		t.Errorf("旧库里的绝对路径没有被修复: %v / %q", err, read)
+	}
+	cases, err := repaired.ListTestcases(ctx, p.ID)
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("测试数据: %v / %+v", err, cases)
+	}
+	if b, err := os.ReadFile(cases[0].InputPath); err != nil || string(b) != "1\n" {
+		t.Errorf("旧库里的测试数据路径没有被修复 %q: %v", cases[0].InputPath, err)
+	}
+}
+
+func TestTailFrom(t *testing.T) {
+	for _, tc := range []struct {
+		in, marker, want string
+		ok               bool
+	}{
+		{`D:\lab\coderoom-data\submissions\1\2301\7\final-001.cpp`, "submissions",
+			"submissions/1/2301/7/final-001.cpp", true},
+		{"/srv/coderoom-data/problems/7/1.in", "problems", "problems/7/1.in", true},
+		// 数据目录自己就在一个同名文件夹里：取最后一次出现的那个。
+		{`D:\submissions\coderoom-data\submissions\1\2301\7\final-001.cpp`, "submissions",
+			"submissions/1/2301/7/final-001.cpp", true},
+		// 已经是相对路径：不要动。
+		{"submissions/1/2301/7/final-001.cpp", "submissions", "", false},
+		// 认不出来：宁可不动，也不要指向一个不存在的地方。
+		{"/var/tmp/whatever.cpp", "submissions", "", false},
+		{"", "submissions", "", false},
+	} {
+		got, ok := tailFrom(tc.in, tc.marker)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("tailFrom(%q, %q) = %q,%v；应为 %q,%v",
+				tc.in, tc.marker, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// looksAbsolute has to answer for the platform that *wrote* the path, not the
+// one reading it: a lab database opened on a Mac for inspection, or a
+// development database copied onto a lab machine.
+func TestLooksAbsolute(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"", false},
+		{"submissions/1/2301/7/final-001.cpp", false},
+		{"/srv/coderoom-data/problems/7/1.in", true},
+		{`D:\机房\coderoom-data\submissions\1\2301\7\final-001.cpp`, true},
+		{`C:/lab/coderoom-data/problems/7/1.in`, true},
+		{`\\school-nas\share\coderoom-data\problems\7\1.in`, true},
+	} {
+		if got := looksAbsolute(tc.in); got != tc.want {
+			t.Errorf("looksAbsolute(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 }

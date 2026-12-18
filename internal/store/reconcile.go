@@ -277,7 +277,7 @@ func (s *Store) PromoteSnapshot(ctx context.Context, sessionID, problemID int64,
 		`SELECT `+submissionCols+` FROM submissions
 		 WHERE session_id=? AND problem_id=? AND kind='snapshot'
 		 ORDER BY id DESC LIMIT 1`, sessionID, problemID)
-	snap, err := scanSubmission(row)
+	snap, err := s.scanSubmission(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("该学生此题没有任何代码快照，无法补交")
 	}

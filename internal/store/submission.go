@@ -84,13 +84,16 @@ func (s *Store) SaveSubmission(ctx context.Context, sub *Submission, code string
 		if err := os.WriteFile(sub.CodePath, []byte(code), 0o644); err != nil {
 			return err
 		}
+		// CodePath is absolute in memory - callers open it - while the
+		// database gets the form that survives the folder being moved.
+		stored := s.relPath(sub.CodePath)
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO submissions(session_id, exam_id, student_no, problem_id,
 			  paper_item_id, language, kind, seq, code_path, code_hash, code_bytes,
 			  created_at, promoted_from, promoted_by)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			sub.SessionID, sub.ExamID, sub.StudentNo, sub.ProblemID, sub.PaperItemID,
-			sub.Language, sub.Kind, sub.Seq, sub.CodePath, sub.CodeHash,
+			sub.Language, sub.Kind, sub.Seq, stored, sub.CodeHash,
 			sub.CodeBytes, sub.CreatedAt, sub.PromotedFrom, sub.PromotedBy)
 		if err != nil {
 			return err
@@ -137,7 +140,7 @@ func (s *Store) LatestDrafts(ctx context.Context, sessionID int64) ([]protocol.D
 			return nil, err
 		}
 		// A missing file must not block login; the student just loses that draft.
-		if b, err := os.ReadFile(path); err == nil {
+		if b, err := os.ReadFile(s.absPath(path)); err == nil {
 			d.Code = string(b)
 		}
 		out = append(out, d)
@@ -146,7 +149,7 @@ func (s *Store) LatestDrafts(ctx context.Context, sessionID int64) ([]protocol.D
 }
 
 func (s *Store) ReadSubmissionCode(sub *Submission) (string, error) {
-	b, err := os.ReadFile(sub.CodePath)
+	b, err := os.ReadFile(s.absPath(sub.CodePath))
 	return string(b), err
 }
 
@@ -160,7 +163,11 @@ const submissionCols = `id, session_id, exam_id, student_no, problem_id, paper_i
 	language, kind, seq, code_path, code_hash, code_bytes, created_at,
 	promoted_from, promoted_by`
 
-func scanSubmission(sc interface{ Scan(...any) error }) (*Submission, error) {
+// scanSubmission is a method so it can resolve code_path: the database holds
+// it relative to the data directory and every caller wants a path it can
+// open. A CodePath that cannot be opened is exactly the trap this whole
+// change is about, so it must not escape this function.
+func (s *Store) scanSubmission(sc interface{ Scan(...any) error }) (*Submission, error) {
 	var x Submission
 	err := sc.Scan(&x.ID, &x.SessionID, &x.ExamID, &x.StudentNo, &x.ProblemID,
 		&x.PaperItemID, &x.Language, &x.Kind, &x.Seq, &x.CodePath, &x.CodeHash,
@@ -168,13 +175,14 @@ func scanSubmission(sc interface{ Scan(...any) error }) (*Submission, error) {
 	if err != nil {
 		return nil, err
 	}
+	x.CodePath = s.absPath(x.CodePath)
 	return &x, nil
 }
 
 func (s *Store) GetSubmission(ctx context.Context, id int64) (*Submission, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+submissionCols+` FROM submissions WHERE id=?`, id)
-	x, err := scanSubmission(row)
+	x, err := s.scanSubmission(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -204,7 +212,7 @@ func (s *Store) ListSubmissions(ctx context.Context, examID int64, kind string, 
 
 	out := []*Submission{}
 	for rows.Next() {
-		x, err := scanSubmission(rows)
+		x, err := s.scanSubmission(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -779,7 +787,7 @@ func (s *Store) LatestFinal(ctx context.Context, sessionID, problemID int64) (*S
 		`SELECT `+submissionCols+` FROM submissions
 		 WHERE session_id=? AND problem_id=? AND kind='final'
 		 ORDER BY id DESC LIMIT 1`, sessionID, problemID)
-	sub, err := scanSubmission(row)
+	sub, err := s.scanSubmission(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
