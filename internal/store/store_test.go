@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"coderoom/internal/protocol"
@@ -563,17 +565,24 @@ func TestRepairsAbsolutePathsFromOlderBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Put the rows back the way the old build wrote them: a Windows absolute
-	// path under a data directory that does not exist here.
-	if _, err := st.db.Exec(`UPDATE submissions SET code_path=?`,
-		`D:\机房\coderoom-data\submissions\`+itoa(exam.ID)+`\2301\`+
-			itoa(p.ID)+`\final-001.cpp`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.db.Exec(`UPDATE testcases SET input_path=?, output_path=?`,
-		`D:\机房\coderoom-data\problems\`+itoa(p.ID)+`\1.in`,
-		`D:\机房\coderoom-data\problems\`+itoa(p.ID)+`\1.out`); err != nil {
-		t.Fatal(err)
+	// Put the rows back the way the old build wrote them: the same files, named
+	// by a Windows absolute path under a data directory that does not exist
+	// here. Built from the paths actually in the database rather than from a
+	// hand-written layout, so this keeps testing the repair and not the
+	// directory naming of whichever build wrote them.
+	const oldRoot = `D:\机房\coderoom-data\`
+	for _, q := range []string{
+		`UPDATE submissions SET code_path = ? || replace(code_path, '/', '\')`,
+		`UPDATE testcases SET input_path = ? || replace(input_path, '/', '\'),
+		                      output_path = ? || replace(output_path, '/', '\')`,
+	} {
+		args := []any{oldRoot}
+		if strings.Contains(q, "output_path") {
+			args = append(args, oldRoot)
+		}
+		if _, err := st.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
 	}
 	st.Close()
 
@@ -642,5 +651,117 @@ func TestLooksAbsolute(t *testing.T) {
 		if got := looksAbsolute(tc.in); got != tc.want {
 			t.Errorf("looksAbsolute(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+// ------------------------------------------------- 编辑测试数据时文件被占用
+
+func seedProblemWithCases(t *testing.T, st *Store, in, out string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
+		Languages: []string{"cpp"}}
+	if _, err := st.CreateProblem(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceTestcases(ctx, p.ID, []TestcaseInput{
+		{Input: in, Output: out, Score: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return p.ID
+}
+
+// A judge worker opens a test case's input file as the student program's stdin
+// and holds it open for the whole run. On Windows that makes deleting the
+// directory fail - and during 练习 something is nearly always being judged, so
+// saving test data would report 「文件正被另一个进程使用」. Worse, the old
+// implementation deleted first: os.RemoveAll carries on past a sharing
+// violation, so one locked file meant the rest of the test data was deleted
+// while the rows still pointed at it.
+func TestReplaceTestcasesWhileAFileIsOpen(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	problemID := seedProblemWithCases(t, st, "1 2\n", "3\n")
+
+	before, err := st.ListTestcases(ctx, problemID)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("测试数据没存上: %v / %+v", err, before)
+	}
+	// Exactly what the judge does, and the reason the save used to fail.
+	held, err := os.Open(before[0].InputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	if err := st.ReplaceTestcases(ctx, problemID, []TestcaseInput{
+		{Input: "5 6\n", Output: "11\n", Score: 100},
+	}); err != nil {
+		t.Fatalf("有文件被判题器占用时保存测试数据失败: %v", err)
+	}
+
+	after, err := st.ListTestcases(ctx, problemID)
+	if err != nil || len(after) != 1 {
+		t.Fatalf("保存后读不到测试数据: %v / %+v", err, after)
+	}
+	for _, c := range []struct{ path, want string }{
+		{after[0].InputPath, "5 6\n"},
+		{after[0].OutputPath, "11\n"},
+	} {
+		b, err := os.ReadFile(c.path)
+		if err != nil {
+			t.Errorf("新的测试数据打不开 %q: %v", c.path, err)
+			continue
+		}
+		if string(b) != c.want {
+			t.Errorf("新的测试数据内容不对 %q: %q", c.path, string(b))
+		}
+	}
+
+	// The other half of writing somewhere new: a judge already running keeps
+	// reading the data it started with, instead of having the answers swapped
+	// underneath it halfway through.
+	b, err := io.ReadAll(held)
+	if err != nil {
+		t.Errorf("判题器手里的那份读不下去了: %v", err)
+	} else if string(b) != "1 2\n" {
+		t.Errorf("判题器手里的那份内容变了: %q", string(b))
+	}
+}
+
+// Saving repeatedly must not accumulate directories: the previous generation
+// goes as soon as nothing references it.
+func TestReplaceTestcasesCleansUpPreviousGenerations(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	problemID := seedProblemWithCases(t, st, "1\n", "1\n")
+
+	for i := 0; i < 3; i++ {
+		if err := st.ReplaceTestcases(ctx, problemID, []TestcaseInput{
+			{Input: "2\n", Output: "2\n", Score: 100},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := os.ReadDir(st.ProblemDir(problemID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("反复保存后留下了 %d 份测试数据目录: %v", len(entries), names)
+	}
+	// And the surviving one is the one the rows point at.
+	cases, err := st.ListTestcases(ctx, problemID)
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("%v / %+v", err, cases)
+	}
+	if _, err := os.Stat(cases[0].InputPath); err != nil {
+		t.Errorf("库里指向的测试数据不存在: %v", err)
 	}
 }

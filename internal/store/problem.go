@@ -2,10 +2,13 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -226,17 +229,44 @@ func (s *Store) DeleteProblem(ctx context.Context, id int64) error {
 	if _, err := s.exec(ctx, `DELETE FROM problems WHERE id=?`, id); err != nil {
 		return err
 	}
-	return os.RemoveAll(s.ProblemDir(id))
+	// The row is what makes the problem gone; the files are housekeeping. A
+	// judge worker running this problem right now holds its input file open,
+	// and on Windows that makes the delete fail - reporting that as a failed
+	// deletion would be a lie, and refusing to delete the problem because of
+	// it would be worse.
+	if err := os.RemoveAll(s.ProblemDir(id)); err != nil {
+		log.Printf("删除题目 %d 的测试数据目录失败（题目已删除，残留文件可手动清理）: %v",
+			id, err)
+	}
+	return nil
 }
 
 // ReplaceTestcases rewrites a problem's entire test data set: files on disk
 // first, then rows in one transaction. Cases are fully replaced rather than
 // merged so the teacher UI never has to reason about partial state.
+//
+// Each save goes into a fresh directory under the problem's own folder, and
+// the old one is removed only after the rows have been swapped. The reason is
+// a judge worker: it opens a test case's input file as the student program's
+// stdin and keeps it open for the whole run, so on Windows deleting that
+// directory fails with 「文件正被另一个进程使用」 - and during 练习, when
+// students submit continuously, something is nearly always being judged.
+//
+// Deleting first was not merely fragile, it was destructive: os.RemoveAll
+// keeps going after a sharing violation, so one locked file meant the rest of
+// the test data was deleted while the rows still pointed at it. A momentary
+// lock turned into a problem with no test data, and the teacher saw one
+// error message about a file being in use.
+//
+// Writing somewhere new also means a judge that is already running finishes
+// against the data it started with, instead of having the answers swapped
+// underneath it halfway through.
 func (s *Store) ReplaceTestcases(ctx context.Context, problemID int64, cases []TestcaseInput) error {
-	dir := s.ProblemDir(problemID)
-	if err := os.RemoveAll(dir); err != nil {
+	gen, err := newGeneration()
+	if err != nil {
 		return err
 	}
+	dir := filepath.Join(s.ProblemDir(problemID), gen)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -263,7 +293,7 @@ func (s *Store) ReplaceTestcases(ctx context.Context, problemID int64, cases []T
 		files = append(files, written{inPath, outPath, score, c.IsSample})
 	}
 
-	return s.write(ctx, func(tx *sql.Tx) error {
+	if err := s.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM testcases WHERE problem_id=?`, problemID); err != nil {
 			return err
@@ -282,7 +312,51 @@ func (s *Store) ReplaceTestcases(ctx context.Context, problemID int64, cases []T
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		// The rows still describe the previous data set, which is still on
+		// disk, so the only casualty is the directory just written.
+		_ = os.RemoveAll(dir)
+		return err
+	}
+
+	// Only now is the old data unreferenced, so only now may it go. Failing
+	// here costs disk space and nothing else - the next save tries again.
+	s.pruneProblemDir(problemID, gen)
+	return nil
+}
+
+// pruneProblemDir removes everything under a problem's folder except the
+// generation now in use. Best effort by design: a file a judge still has open
+// cannot be deleted on Windows, and leaving it is the right answer - it is
+// unreferenced, the next save will try again, and the alternative is failing
+// a save that has already succeeded.
+func (s *Store) pruneProblemDir(problemID int64, keep string) {
+	root := s.ProblemDir(problemID)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Name() == keep {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+			log.Printf("清理题目 %d 的旧测试数据 %s 失败（不影响本次保存，下次保存会再试）: %v",
+				problemID, e.Name(), err)
+		}
+	}
+}
+
+// newGeneration names one save of a problem's test data. Random rather than a
+// timestamp: Windows' clock ticks about once every 15ms, and two saves inside
+// one tick would land in the same directory - which is the exact situation
+// this is here to avoid.
+func newGeneration() (string, error) {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("生成测试数据目录名失败: %w", err)
+	}
+	return "v" + hex.EncodeToString(b), nil
 }
 
 func (s *Store) ListTestcases(ctx context.Context, problemID int64) ([]Testcase, error) {
