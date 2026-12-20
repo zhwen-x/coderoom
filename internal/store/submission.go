@@ -463,6 +463,10 @@ type ScoreRow struct {
 	MaxScore     int    `json:"max_score"`
 	TimeMS       int    `json:"time_ms"`
 	MemoryKB     int    `json:"memory_kb"`
+	// PromotedBy is empty for a submission the student handed in themselves.
+	// The gradebook carries it because 「分数的来路写在分数旁边」 is only true
+	// if it is written where the score is read.
+	PromotedBy string `json:"promoted_by,omitempty"`
 }
 
 // ExamScores returns the best judged result per student+problem. "Best" means
@@ -471,7 +475,8 @@ type ScoreRow struct {
 func (s *Store) ExamScores(ctx context.Context, examID int64) ([]ScoreRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT sess.student_no, sess.name, sess.class, s.problem_id, s.id, s.language,
-		       r.verdict, r.score, r.max_score, r.time_ms, r.memory_kb
+		       r.verdict, r.score, r.max_score, r.time_ms, r.memory_kb,
+		       s.promoted_by
 		FROM submissions s
 		JOIN sessions sess ON sess.id = s.session_id
 		JOIN judge_results r ON r.submission_id = s.id
@@ -496,7 +501,7 @@ func (s *Store) ExamScores(ctx context.Context, examID int64) ([]ScoreRow, error
 		var x ScoreRow
 		if err := rows.Scan(&x.StudentNo, &x.Name, &x.Class, &x.ProblemID,
 			&x.SubmissionID, &x.Language, &x.Verdict, &x.Score, &x.MaxScore,
-			&x.TimeMS, &x.MemoryKB); err != nil {
+			&x.TimeMS, &x.MemoryKB, &x.PromotedBy); err != nil {
 			return nil, err
 		}
 		out = append(out, x)

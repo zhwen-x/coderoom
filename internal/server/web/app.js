@@ -1453,6 +1453,11 @@ async function openSubmission(id) {
 
 // --------------------------------------------------------------- score view
 
+const PROMOTED_LABEL = {
+  auto: { short: '自动', hint: '考试结束时按设定自动补交的定时快照，不是学生自己点的提交' },
+  teacher: { short: '补交', hint: '教师在「对账」里用定时快照补交，不是学生自己点的提交' },
+};
+
 async function viewScores() {
   if (!S.examId) return setMain(el('div', { class: 'empty' }, '请先在「考试/练习」中选择一场。'));
   const d = await api(`/exams/${S.examId}/scores`);
@@ -1466,9 +1471,18 @@ async function viewScores() {
     el('td', {}, row.class || '-'), el('td', {}, row.student_no), el('td', {}, row.name),
     ...d.problems.map((p) => {
       const c = row.cells[String(p.problem_id)];
-      return el('td', { class: 'num' }, c
-        ? el('span', { class: `v v-${c.verdict}`, title: `${c.verdict} ${c.case_score}/${c.case_max}` }, c.scaled)
-        : '-');
+      if (!c) return el('td', { class: 'num' }, '-');
+      // A mark that did not come from the student pressing 提交 says so right
+      // here, next to the number. 「分数的来路写在分数旁边」 is only true if
+      // it is written where the score is read - and with 「结束时自动提交」 on,
+      // a whole class's marks can come from promoted snapshots.
+      const from = PROMOTED_LABEL[c.promoted_by];
+      return el('td', { class: 'num' },
+        el('span', {
+          class: `v v-${c.verdict}`,
+          title: `${c.verdict} ${c.case_score}/${c.case_max}`,
+        }, c.scaled),
+        from ? el('span', { class: 'tag', title: from.hint }, from.short) : null);
     }),
     el('td', { class: 'num' }, el('strong', {}, row.total))));
 
@@ -1479,7 +1493,8 @@ async function viewScores() {
       el('a', { href: `/api/teacher/exams/${S.examId}/scores.csv?t=${encodeURIComponent(S.token)}` },
         el('button', { class: 'primary' }, '导出 CSV (Excel)'))),
     el('p', { class: 'muted' },
-      '单元格为折算到试卷分值后的得分；鼠标悬停可见原始测试点得分。只统计终稿提交中得分最高的一次。'),
+      '单元格为折算到试卷分值后的得分；鼠标悬停可见原始测试点得分。只统计终稿提交中得分最高的一次。' +
+      '标「自动」或「补交」的是用定时快照补交的，不是学生自己点的提交；导出的 CSV 里有「补交说明」一列。'),
     d.rows.length
       ? el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, head), el('tbody', {}, body)))
       : el('div', { class: 'empty' }, '还没有学生登录或提交。')));

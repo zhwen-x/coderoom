@@ -484,6 +484,11 @@ type scoreCell struct {
 	Scaled       int    `json:"scaled"`
 	Language     string `json:"language"`
 	TimeMS       int    `json:"time_ms"`
+	// PromotedBy says this score came from a snapshot promoted into a
+	// submission rather than from the student pressing 提交: "teacher" for a
+	// repair made by hand in 对账, "auto" for the exam's own 「结束时自动提交」
+	// rule. Empty otherwise.
+	PromotedBy string `json:"promoted_by,omitempty"`
 }
 
 type scoreRow struct {
@@ -578,6 +583,7 @@ func (s *Server) buildScores(r *http.Request, examID int64) (*scoresResponse, er
 			Scaled:       scaled,
 			Language:     b.Language,
 			TimeMS:       b.TimeMS,
+			PromotedBy:   b.PromotedBy,
 		}
 		row.Total += scaled
 	}
@@ -635,19 +641,43 @@ func (s *Server) handleExamScoresCSV(w http.ResponseWriter, r *http.Request) {
 		header = append(header, fmt.Sprintf("第%d题 %s (%d分)", p.Idx, p.Title, p.Score))
 	}
 	header = append(header, fmt.Sprintf("总分 (%d分)", resp.TotalScore))
+	// A score that did not come from the student pressing 提交 has to say so
+	// where the score is read, not only in the exported code bundle. One
+	// column rather than a mark inside a cell: a teacher sorting or filtering
+	// in Excel can then see at a glance whose marks came from a promotion.
+	header = append(header, "补交说明")
 	_ = cw.Write(header)
 
 	for _, row := range resp.Rows {
 		rec := []string{row.Class, row.StudentNo, row.Name}
+		var promoted []string
 		for _, p := range resp.Problems {
-			if cell, ok := row.Cells[fmt.Sprint(p.ProblemID)]; ok {
-				rec = append(rec, fmt.Sprintf("%d (%s)", cell.Scaled, cell.Verdict))
-			} else {
+			cell, ok := row.Cells[fmt.Sprint(p.ProblemID)]
+			if !ok {
 				rec = append(rec, "")
+				continue
+			}
+			rec = append(rec, fmt.Sprintf("%d (%s)", cell.Scaled, cell.Verdict))
+			if note := promotedShort(cell.PromotedBy); note != "" {
+				promoted = append(promoted, fmt.Sprintf("第%d题%s", p.Idx, note))
 			}
 		}
 		rec = append(rec, strconv.Itoa(row.Total))
+		rec = append(rec, strings.Join(promoted, "；"))
 		_ = cw.Write(rec)
+	}
+}
+
+// promotedShort names the origin of a score in the few characters a
+// spreadsheet cell can carry.
+func promotedShort(by string) string {
+	switch by {
+	case store.PromotedByAuto:
+		return "自动补交"
+	case store.PromotedByTeacher:
+		return "教师补交"
+	default:
+		return ""
 	}
 }
 

@@ -1071,3 +1071,58 @@ func TestAutoSubmitOnEnd(t *testing.T) {
 		}
 	})
 }
+
+// 「分数的来路永远写在分数旁边」是 README 立下的原则，而在很长一段时间里成绩
+// 单并不写——补交的标注只出现在导出的代码包里。开了「结束时自动提交」之后，
+// 一整个班的分数都可能来自补交，这条原则就必须在成绩页和 CSV 上成立。
+func TestScoresSayWhereAPromotedMarkCameFrom(t *testing.T) {
+	h := newHarness(t)
+	h.startWorkers()
+	problemID, _ := h.seedExam()
+	var e store.Exam
+	status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+		"name": "补交标注", "type": "exam", "state": "running",
+		"auto_submit_on_end": true,
+		"items":              []map[string]any{{"problem_id": problemID, "score": 100}},
+	}, true)
+	h.mustJSON(status, raw, &e)
+	h.writeSnapshotOnly(t, e.ID, problemID, "2301", "张三", "int main(){return 0;}")
+
+	status, raw = h.do(http.MethodPost, "/api/teacher/exams/"+itoa(e.ID)+"/state",
+		map[string]any{"state": protocol.ExamStateEnded}, true)
+	h.mustJSON(status, raw, nil)
+
+	// The judge has to have produced a result before a score exists at all.
+	var scores scoresResponse
+	for i := 0; i < 100; i++ {
+		status, raw = h.do(http.MethodGet, "/api/teacher/exams/"+itoa(e.ID)+"/scores", nil, true)
+		scores = scoresResponse{}
+		h.mustJSON(status, raw, &scores)
+		if len(scores.Rows) == 1 && len(scores.Rows[0].Cells) == 1 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(scores.Rows) != 1 || len(scores.Rows[0].Cells) != 1 {
+		t.Fatalf("没有等到成绩: %+v", scores.Rows)
+	}
+	for _, cell := range scores.Rows[0].Cells {
+		if cell.PromotedBy != store.PromotedByAuto {
+			t.Errorf("成绩单没有写明这一分是自动补交来的: %+v", cell)
+		}
+	}
+
+	// And the CSV, which is what actually gets handed around.
+	status, raw = h.do(http.MethodGet,
+		"/api/teacher/exams/"+itoa(e.ID)+"/scores.csv", nil, true)
+	if status != http.StatusOK {
+		t.Fatalf("导出 CSV 失败: %d", status)
+	}
+	csv := string(raw)
+	if !strings.Contains(csv, "补交说明") {
+		t.Errorf("CSV 没有「补交说明」这一列:\n%s", csv)
+	}
+	if !strings.Contains(csv, "自动补交") {
+		t.Errorf("CSV 没有写明哪一题是自动补交的:\n%s", csv)
+	}
+}
