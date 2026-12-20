@@ -204,8 +204,15 @@ func (j *Judger) Judge(ctx context.Context, req Request) (*Result, error) {
 		})
 		cr := protocol.CaseResult{Index: tc.Index, MaxScore: tc.Score}
 		if err != nil {
+			// The run never happened: the test data is missing, the sandbox
+			// could not be set up, something at this level. Deliberately not
+			// a `continue` any more - that skipped the aggregation below and
+			// left the overall verdict at AC while the score stayed 0, so a
+			// submission that could not be judged at all was reported to the
+			// teacher as 通过 with 0 分.
 			cr.Verdict = protocol.VerdictSE
 			cr.Message = "运行失败: " + err.Error()
+			result.note(cr.Verdict)
 			allAC = false
 			result.Cases = append(result.Cases, cr)
 			continue
@@ -257,9 +264,7 @@ func (j *Judger) Judge(ctx context.Context, req Request) (*Result, error) {
 
 		if cr.Verdict != protocol.VerdictAC {
 			allAC = false
-			if result.Verdict == protocol.VerdictAC {
-				result.Verdict = cr.Verdict // first failing verdict wins overall
-			}
+			result.note(cr.Verdict)
 		}
 		result.Score += cr.Score
 		result.Cases = append(result.Cases, cr)
@@ -273,6 +278,24 @@ func (j *Judger) Judge(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 	return result, nil
+}
+
+// note folds one case's verdict into the overall one.
+//
+// The first failure normally stands - a student reading 「第 3 个测试点 WA」
+// does not also need to hear about the two after it. SE is the exception and
+// wins outright, from whichever check produced it: it does not mean the
+// answer was wrong, it means the submission was not judged, and that must not
+// end up hidden behind an earlier wrong answer. Before this was one function,
+// a case that failed to run at all left the overall verdict at AC with a
+// score of 0 - 通过 and 零分 at the same time, on the teacher's scoreboard.
+func (r *Result) note(caseVerdict string) {
+	if caseVerdict == protocol.VerdictAC {
+		return
+	}
+	if caseVerdict == protocol.VerdictSE || r.Verdict == protocol.VerdictAC {
+		r.Verdict = caseVerdict
+	}
 }
 
 // reportedTimeMS prefers measured CPU time but falls back to wall time on

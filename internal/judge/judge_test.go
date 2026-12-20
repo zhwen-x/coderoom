@@ -289,3 +289,61 @@ int main() {
 		t.Errorf("score = %d, want 0 on OLE", res.Score)
 	}
 }
+
+// A submission that could not be judged must not be reported as 通过.
+//
+// The first version of the case loop skipped the aggregation when the run
+// itself failed - a `continue` that jumped over it - so a case with no test
+// data on disk produced the overall verdict AC and a score of 0: 通过 and
+// 零分 at once, on the teacher's scoreboard. Found on real hardware by saving
+// test data while a submission was compiling, which left the judge opening a
+// path that no longer existed.
+func TestJudgeMissingTestDataIsNotReportedAsAccepted(t *testing.T) {
+	j := newTestJudger(t)
+	requireLang(t, j, protocol.LangCPP)
+
+	cases := mustCases(t, [][2]string{{"1 2\n", "3\n"}}, 100)
+	// Exactly what a judge task holds after its test data has been replaced
+	// underneath it: a path that was right when the task was built.
+	if err := os.Remove(cases[0].InputPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := j.Judge(context.Background(), Request{
+		Language: protocol.LangCPP, Code: cppSum, Cases: cases,
+		Problem: Problem{TimeLimitMS: 2000, MemoryLimitMB: 256, ScoreMode: "sum"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict == protocol.VerdictAC {
+		t.Errorf("判不了的提交被报成了 AC（得分 %d/%d，测试点 %+v）",
+			res.Score, res.MaxScore, res.Cases)
+	}
+	if res.Verdict != protocol.VerdictSE {
+		t.Errorf("verdict = %q，应为 SE", res.Verdict)
+	}
+}
+
+// And SE has to win over an earlier failure rather than hide behind it: a
+// teacher seeing WA assumes the judging worked.
+func TestJudgeSystemErrorOutranksAnEarlierWrongAnswer(t *testing.T) {
+	j := newTestJudger(t)
+	requireLang(t, j, protocol.LangCPP)
+
+	cases := mustCases(t, [][2]string{{"1 2\n", "999\n"}, {"3 4\n", "7\n"}}, 50)
+	if err := os.Remove(cases[1].InputPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := j.Judge(context.Background(), Request{
+		Language: protocol.LangCPP, Code: cppSum, Cases: cases,
+		Problem: Problem{TimeLimitMS: 2000, MemoryLimitMB: 256, ScoreMode: "sum"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != protocol.VerdictSE {
+		t.Errorf("verdict = %q，应为 SE —— 判不了的那个测试点不能被前面的 WA 盖住", res.Verdict)
+	}
+}
