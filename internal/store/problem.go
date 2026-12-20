@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"coderoom/internal/protocol"
 )
@@ -319,26 +320,53 @@ func (s *Store) ReplaceTestcases(ctx context.Context, problemID int64, cases []T
 		return err
 	}
 
-	// Only now is the old data unreferenced, so only now may it go. Failing
-	// here costs disk space and nothing else - the next save tries again.
+	// Old generations are swept, but not this one's predecessor - see
+	// pruneProblemDir for why the previous data has to outlive the save.
 	s.pruneProblemDir(problemID, gen)
 	return nil
 }
 
-// pruneProblemDir removes everything under a problem's folder except the
-// generation now in use. Best effort by design: a file a judge still has open
-// cannot be deleted on Windows, and leaving it is the right answer - it is
-// unreferenced, the next save will try again, and the alternative is failing
-// a save that has already succeeded.
+// staleGenerationAge is how long a replaced test data set is kept after
+// nothing in the database refers to it any more.
+//
+// It exists because a judge task resolves its paths when it is built and uses
+// them for the rest of the run: it opens the input file as the student's
+// stdin and reads the expected output after the program exits, with a compile
+// in between. Deleting the previous generation as soon as the rows were
+// swapped pulled the data out from under any task already in flight - caught
+// on real hardware, where saving test data during a 练习 left the submission
+// that was compiling at that moment with 「运行失败: open ...\1.in: The system
+// cannot find the path specified」.
+//
+// Half an hour is far longer than any single judge task can last (the wall
+// limit is a few seconds per case) and costs a few kilobytes per save.
+const staleGenerationAge = 30 * time.Minute
+
+// pruneProblemDir removes test data generations that nothing refers to any
+// more and that are old enough for every judge task that could have been
+// using them to be long finished.
+//
+// Best effort twice over: leftovers are harmless, and failing to remove one
+// must never fail a save that has already succeeded. On Windows the file a
+// judge still holds open cannot be deleted at all, so leaving it is not just
+// acceptable, it is the only option.
 func (s *Store) pruneProblemDir(problemID int64, keep string) {
 	root := s.ProblemDir(problemID)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
+	cutoff := time.Now().Add(-staleGenerationAge)
 	for _, e := range entries {
 		if e.Name() == keep {
 			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(cutoff) {
+			continue // young enough that a judge task may still be reading it
 		}
 		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
 			log.Printf("清理题目 %d 的旧测试数据 %s 失败（不影响本次保存，下次保存会再试）: %v",

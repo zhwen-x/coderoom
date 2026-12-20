@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"coderoom/internal/protocol"
 )
@@ -730,38 +731,71 @@ func TestReplaceTestcasesWhileAFileIsOpen(t *testing.T) {
 	}
 }
 
-// Saving repeatedly must not accumulate directories: the previous generation
-// goes as soon as nothing references it.
-func TestReplaceTestcasesCleansUpPreviousGenerations(t *testing.T) {
+// A replaced test data set has to outlive the save: a judge task resolves its
+// paths when it is built and keeps using them through a compile and a run, so
+// deleting the previous generation immediately pulled the data out from under
+// anything already in flight. It is swept later, once no task could still be
+// using it.
+func TestReplaceTestcasesKeepsRecentGenerationsAndSweepsOldOnes(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 	problemID := seedProblemWithCases(t, st, "1\n", "1\n")
 
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		if err := st.ReplaceTestcases(ctx, problemID, []TestcaseInput{
 			{Input: "2\n", Output: "2\n", Score: 100},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	entries, err := os.ReadDir(st.ProblemDir(problemID))
+	root := st.ProblemDir(problemID)
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Errorf("反复保存后留下了 %d 份测试数据目录: %v", len(entries), names)
+	if len(entries) < 2 {
+		t.Errorf("刚被替换的测试数据立刻就被删了，正在判的作业会读不到: %v", entries)
 	}
-	// And the surviving one is the one the rows point at.
+
+	// Age everything except the live generation past the grace period: the
+	// next save must clear them out rather than letting them pile up for ever.
 	cases, err := st.ListTestcases(ctx, problemID)
 	if err != nil || len(cases) != 1 {
 		t.Fatalf("%v / %+v", err, cases)
 	}
-	if _, err := os.Stat(cases[0].InputPath); err != nil {
-		t.Errorf("库里指向的测试数据不存在: %v", err)
+	live := filepath.Base(filepath.Dir(cases[0].InputPath))
+	long := time.Now().Add(-staleGenerationAge - time.Hour)
+	for _, e := range entries {
+		if e.Name() == live {
+			continue
+		}
+		if err := os.Chtimes(filepath.Join(root, e.Name()), long, long); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.ReplaceTestcases(ctx, problemID, []TestcaseInput{
+		{Input: "3\n", Output: "3\n", Score: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err = os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What is left: the generation just written, plus the one it replaced.
+	if len(entries) != 2 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("过期的测试数据目录没有被清理，剩下 %d 份: %v", len(entries), names)
+	}
+	cases, err = st.ListTestcases(ctx, problemID)
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("%v / %+v", err, cases)
+	}
+	if b, err := os.ReadFile(cases[0].InputPath); err != nil || string(b) != "3\n" {
+		t.Errorf("库里指向的测试数据不对: %v / %q", err, string(b))
 	}
 }
