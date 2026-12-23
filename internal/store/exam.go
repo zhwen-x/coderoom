@@ -401,6 +401,16 @@ func (s *Store) SetExamPolicy(ctx context.Context, id int64, p protocol.Policy) 
 	return version, nil
 }
 
+// hasFinished reports whether an exam in this state has already been through
+// to the end of a run, and therefore carries an end_at from that run.
+func hasFinished(state string) bool {
+	switch state {
+	case protocol.ExamStateEnded, protocol.ExamStateJudging, protocol.ExamStateGraded:
+		return true
+	}
+	return false
+}
+
 // hasRun reports whether an exam in this state has already been opened once,
 // and therefore carries timestamps from that run.
 func hasRun(state string) bool {
@@ -475,6 +485,58 @@ func (s *Store) EndExpiredExams(ctx context.Context, nowMS int64) ([]*Exam, erro
 	return out, nil
 }
 
+// GradeDrainedExams moves 「判题中」 exams whose queue has emptied to 「已评分」,
+// and returns the ones it changed so the caller can log them.
+//
+// Without this, 判题中 is a one-way door: 全部重判 puts an exam into it and
+// nothing ever takes it out, so a finished exam sits on the teacher's page
+// claiming to be judging hours after the last task was judged - and the label
+// that was supposed to mean "results are not final yet" comes to mean nothing.
+//
+// Draining is judged from the queue, not from a count of what was enqueued: a
+// task requeued by RequeueStaleTasks after a crash, or one a teacher sent back
+// with 单独重判, has to keep the exam in 判题中 for as long as it is waiting.
+func (s *Store) GradeDrainedExams(ctx context.Context) ([]*Exam, error) {
+	var out []*Exam
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT `+examCols+` FROM exams
+			WHERE state = ? AND NOT EXISTS (
+			  SELECT 1 FROM judge_tasks t
+			  JOIN submissions sub ON sub.id = t.submission_id
+			  WHERE sub.exam_id = exams.id AND t.state IN ('pending','running'))`,
+			protocol.ExamStateJudging)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			e, err := scanExam(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, e)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		now := NowMS()
+		for _, e := range out {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE exams SET state=?, updated_at=? WHERE id=?`,
+				protocol.ExamStateGraded, now, e.ID); err != nil {
+				return err
+			}
+			e.State = protocol.ExamStateGraded
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // normalizeLanguages keeps only languages this build knows, in a fixed order,
 // and reads an empty set as "all of them" - which is what an exam created
 // before this setting existed stores.
@@ -537,6 +599,23 @@ func (s *Store) SetExamState(ctx context.Context, id int64, state string) error 
 		}
 
 		switch {
+		case state == protocol.ExamStateRunning && hasFinished(prev):
+			// 开考 on an exam that has already finished means 「再考一轮」, the
+			// same as 发布 then 开考 does - so it has to clear the same clock.
+			//
+			// It did not, and the result was an exam that ended itself within
+			// seconds: start_at was stamped now, the old end_at was left
+			// sitting in front of it, and the deadline sweep read that as
+			// 「时间到了」. Before the sweep existed it was quieter and worse -
+			// the exam called itself 进行中 and refused every 提交.
+			//
+			// Keyed on "has finished" rather than "has run": re-running start
+			// on an exam that is still 进行中 would restart the countdown under
+			// a room full of students.
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE exams SET start_at=?, end_at=NULL WHERE id=?`, now, id); err != nil {
+				return err
+			}
 		case state == protocol.ExamStateRunning:
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE exams SET start_at=COALESCE(start_at, ?) WHERE id=?`, now, id); err != nil {

@@ -457,8 +457,19 @@ func (s *Server) handleJudgeExam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	// 判题中 says where the exam is in its life, not what the judge queue is
+	// doing, so only an exam that has already finished may be moved into it.
+	//
+	// An exam or practice that is still open stays open. Fixing the test data
+	// and pressing 全部重判 is a normal thing to do in the middle of a practice,
+	// and marking the session 判题中 closed it: 判题中 is not an open state, so
+	// every client in the room auto-handed-in and dropped back to the login
+	// screen, nobody could log in again, and the dashboard stopped recording
+	// heartbeats - all from a button whose job is to re-run the judge.
 	if n > 0 {
-		_ = s.st.SetExamState(r.Context(), id, protocol.ExamStateJudging)
+		if exam, err := s.st.GetExam(r.Context(), id); err == nil && !exam.IsOpen() {
+			_ = s.st.SetExamState(r.Context(), id, protocol.ExamStateJudging)
+		}
 	}
 	s.audit(r, "exam.judge", fmt.Sprint(id), map[string]any{"queued": n})
 	writeJSON(w, http.StatusOK, map[string]any{"queued": n})

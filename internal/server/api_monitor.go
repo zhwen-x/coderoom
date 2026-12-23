@@ -67,7 +67,8 @@ func (s *Server) sweepOfflineSessions(ctx context.Context) {
 	}
 }
 
-// sweepExpiredExams ends exams whose deadline has passed.
+// sweepExpiredExams ends exams whose deadline has passed, and closes the
+// judging of the ones that are already over.
 //
 // The transition nobody else can make. A teacher who set 「时长 60 分钟」 has
 // said when the exam ends and has no reason to come back and say it again,
@@ -91,6 +92,18 @@ func (s *Server) sweepExpiredExams(ctx context.Context) {
 			for _, e := range ended {
 				s.logger.Printf("考试「%s」(#%d) 已到交卷时间，状态改为已结束", e.Name, e.ID)
 				s.onExamEnded(ctx, e)
+			}
+
+			// Same ticker on purpose: both transitions are "the teacher's page
+			// should stop saying something that is no longer true", and ten
+			// seconds of lag on either is invisible.
+			graded, err := s.st.GradeDrainedExams(ctx)
+			if err != nil {
+				s.logger.Printf("判题收尾巡检: %v", err)
+				continue
+			}
+			for _, e := range graded {
+				s.logger.Printf("考试「%s」(#%d) 的提交已全部判完，状态改为已评分", e.Name, e.ID)
 			}
 		}
 	}

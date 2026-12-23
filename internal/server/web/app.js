@@ -272,6 +272,10 @@ async function refreshExams() {
 const LANG_IDS = ['cpp', 'c', 'python'];
 const LANG_LABEL = { cpp: 'C++', c: 'C', python: 'Python' };
 
+// HAS_RUN mirrors the server's own rule for "this exam has already been
+// opened once, and carries timestamps from that run" (store.hasRun).
+const HAS_RUN = { running: true, ended: true, judging: true, graded: true };
+
 const STATE_LABEL = {
   draft: '草稿', published: '已发布', running: '进行中',
   ended: '已结束', judging: '判题中', graded: '已评分',
@@ -312,6 +316,17 @@ function examControlPanel() {
   if (!e) return null;
 
   const setState = async (state) => {
+    // Going back to 已发布/开考 from a state that has already run is the
+    // server's "run it again": it clears start_at and end_at so the next run
+    // gets its own clock. That is a real thing a teacher wants, and a terrible
+    // thing to do by accident to an exam whose results are already out - and
+    // 全部重判 lands an exam in 判题中, right next to these two buttons.
+    if ((state === 'published' || state === 'running') && HAS_RUN[e.state]) {
+      const what = state === 'running' ? '开考' : '发布';
+      if (!confirm(`「${e.name}」已经考过一轮（当前${STATE_LABEL[e.state] || e.state}）。`
+        + `${what}会把它重新开放给学生，并清掉原来的开始和结束时间，重新计时。`
+        + '已有的提交和成绩不受影响。确定要重开吗？')) return;
+    }
     try {
       await api(`/exams/${e.id}/state`, { method: 'POST', body: JSON.stringify({ state }) });
       await refreshExams();
