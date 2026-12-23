@@ -219,11 +219,12 @@ func (s *Server) handleClientPaper(w http.ResponseWriter, r *http.Request, sess 
 	}
 
 	resp := protocol.PaperResponse{
-		Envelope: s.envelope(exam.PolicyVersion),
-		PaperID:  paper.ID,
-		Deadline: exam.Deadline(),
-		Items:    []protocol.PaperItem{},
-		Drafts:   []protocol.Draft{},
+		Envelope:  s.envelope(exam.PolicyVersion),
+		PaperID:   paper.ID,
+		Deadline:  exam.Deadline(),
+		Languages: exam.Languages,
+		Items:     []protocol.PaperItem{},
+		Drafts:    []protocol.Draft{},
 	}
 	unlocked, reason := exam.PaperUnlocked(store.NowMS())
 	resp.Locked, resp.Reason = !unlocked, reason
@@ -377,14 +378,15 @@ func (s *Server) handleClientSubmit(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
-	problem, err := s.st.GetProblem(r.Context(), req.ProblemID)
-	if err != nil {
+	if _, err := s.st.GetProblem(r.Context(), req.ProblemID); err != nil {
 		writeError(w, http.StatusNotFound, "no_problem", "题目不存在")
 		return
 	}
 	lang := normalizeLang(req.Language)
-	if !contains(problem.Languages, lang) {
-		writeError(w, http.StatusBadRequest, "lang_not_allowed", "该题目不允许使用该语言")
+	// The exam decides, not the problem: the same problem is used in the C++
+	// exam and in the Python one.
+	if !contains(exam.Languages, lang) {
+		writeError(w, http.StatusBadRequest, "lang_not_allowed", "本场不允许使用该语言")
 		return
 	}
 

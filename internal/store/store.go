@@ -133,6 +133,11 @@ var addedColumns = []addedColumn{
 	// ends, and who a promoted submission was promoted by.
 	{"exams", "auto_submit_on_end", "INTEGER NOT NULL DEFAULT 0"},
 	{"submissions", "promoted_by", "TEXT NOT NULL DEFAULT ''"},
+
+	// Answering languages moved from the problem to the exam. The problems
+	// table keeps its now-unused languages column: dropping it buys nothing
+	// and an old database would have to be rewritten for it.
+	{"exams", "languages", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func (s *Store) addColumns() error {

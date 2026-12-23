@@ -89,6 +89,10 @@ CREATE TABLE IF NOT EXISTS exams (
   -- problems they wrote code in but never submitted. Off by default: see
   -- auto_submit_on_end in exam.go for why that default is the careful one.
   auto_submit_on_end INTEGER NOT NULL DEFAULT 0,
+  -- Which languages students may answer in. Belongs to the exam, not to each
+  -- problem: the same A+B is used in the C++ exam and in the Python one.
+  -- Empty means all of them.
+  languages         TEXT NOT NULL DEFAULT '',
   policy_json       TEXT NOT NULL DEFAULT '{}',
   policy_version    INTEGER NOT NULL DEFAULT 1,
   state             TEXT NOT NULL DEFAULT 'draft',

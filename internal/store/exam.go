@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"coderoom/internal/protocol"
 )
@@ -32,12 +33,19 @@ type Exam struct {
 	// on purpose. With it on, every such submission is recorded as promoted
 	// and marked 「自动补交」 wherever a score is shown, so a mark that did
 	// not come from the student pressing 提交 always says so.
-	AutoSubmitOnEnd bool            `json:"auto_submit_on_end"`
-	Policy          protocol.Policy `json:"policy"`
-	PolicyVersion   int             `json:"policy_version"`
-	State           string          `json:"state"`
-	CreatedAt       int64           `json:"created_at"`
-	UpdatedAt       int64           `json:"updated_at"`
+	AutoSubmitOnEnd bool `json:"auto_submit_on_end"`
+	// Languages the students of this exam may answer in.
+	//
+	// It belongs here rather than on each problem: 「这是一场 C++ 上机考」 is a
+	// fact about the session, and the same A+B 题 gets used in the C++ exam and
+	// in the Python one. Empty means all of them, which is what an exam created
+	// before this setting existed reads as.
+	Languages     []string        `json:"languages"`
+	Policy        protocol.Policy `json:"policy"`
+	PolicyVersion int             `json:"policy_version"`
+	State         string          `json:"state"`
+	CreatedAt     int64           `json:"created_at"`
+	UpdatedAt     int64           `json:"updated_at"`
 }
 
 // IsOpen reports whether a client may log in to this exam at all.
@@ -167,12 +175,13 @@ func (s *Store) CreateExam(ctx context.Context, e *Exam, items []PaperItemInput)
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO exams(name, type, paper_template_id, per_student_paper,
 			  start_at, end_at, duration_min, roster_required, passcode,
-			  show_results, allow_rejudge, auto_submit_on_end, policy_json,
-			  policy_version, state, created_at, updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			  show_results, allow_rejudge, auto_submit_on_end, languages,
+			  policy_json, policy_version, state, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			e.Name, e.Type, e.PaperTemplateID, b2i(e.PerStudentPaper),
 			e.StartAt, e.EndAt, e.DurationMin, b2i(e.RosterRequired), e.Passcode,
 			b2i(e.ShowResults), b2i(e.AllowRejudge), b2i(e.AutoSubmitOnEnd),
+			strings.Join(normalizeLanguages(e.Languages), ","),
 			string(policy), e.PolicyVersion, e.State, now, now)
 		if err != nil {
 			return err
@@ -280,15 +289,16 @@ func insertPaperTx(ctx context.Context, tx *sql.Tx, examID int64, templateID *in
 
 const examCols = `id, name, type, paper_template_id, per_student_paper, start_at, end_at,
 	duration_min, roster_required, passcode, show_results, allow_rejudge,
-	auto_submit_on_end, policy_json, policy_version, state, created_at, updated_at`
+	auto_submit_on_end, languages, policy_json, policy_version, state,
+	created_at, updated_at`
 
 func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
 	var e Exam
 	var perStudent, roster, show, rejudge, autoSubmit int
-	var policyJSON string
+	var policyJSON, langs string
 	err := sc.Scan(&e.ID, &e.Name, &e.Type, &e.PaperTemplateID, &perStudent,
 		&e.StartAt, &e.EndAt, &e.DurationMin, &roster, &e.Passcode, &show,
-		&rejudge, &autoSubmit, &policyJSON, &e.PolicyVersion, &e.State,
+		&rejudge, &autoSubmit, &langs, &policyJSON, &e.PolicyVersion, &e.State,
 		&e.CreatedAt, &e.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -298,6 +308,7 @@ func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
 	e.ShowResults = show != 0
 	e.AllowRejudge = rejudge != 0
 	e.AutoSubmitOnEnd = autoSubmit != 0
+	e.Languages = normalizeLanguages(splitCSV(langs))
 	// Whether a policy was stored is decided by the column being populated,
 	// never by a field inside it. Keying off Policy.Version would conflate "no
 	// policy saved" with "a policy that happens to carry no version", and a
@@ -460,6 +471,43 @@ func (s *Store) EndExpiredExams(ctx context.Context, nowMS int64) ([]*Exam, erro
 	})
 	if err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// normalizeLanguages keeps only languages this build knows, in a fixed order,
+// and reads an empty set as "all of them" - which is what an exam created
+// before this setting existed stores.
+func normalizeLanguages(in []string) []string {
+	seen := map[string]bool{}
+	for _, l := range in {
+		seen[strings.ToLower(strings.TrimSpace(l))] = true
+	}
+	out := []string{}
+	for _, l := range protocol.AllLanguages() {
+		if seen[l] {
+			out = append(out, l)
+		}
+	}
+	if len(out) == 0 {
+		return protocol.AllLanguages()
+	}
+	return out
+}
+
+// SetExamLanguages changes which languages this exam accepts. Editable after
+// creation on purpose: a teacher who picked the wrong one would otherwise have
+// to rebuild the whole exam, and 「这场改用 Python」 is a normal thing to decide
+// late.
+func (s *Store) SetExamLanguages(ctx context.Context, id int64, langs []string) ([]string, error) {
+	out := normalizeLanguages(langs)
+	res, err := s.exec(ctx, `UPDATE exams SET languages=?, updated_at=? WHERE id=?`,
+		strings.Join(out, ","), NowMS(), id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
 	}
 	return out, nil
 }

@@ -36,7 +36,6 @@ type Problem struct {
 	MemoryLimitMB int               `json:"memory_limit_mb"`
 	Difficulty    int               `json:"difficulty"`
 	Tags          []string          `json:"tags"`
-	Languages     []string          `json:"languages"`
 	ScoreMode     string            `json:"score_mode"`
 	// FloatEps is the tolerance for numeric output; 0 means an exact match.
 	// Set it on problems whose answer is a real number, where demanding the
@@ -62,7 +61,6 @@ func (p *Problem) ToProtocol() *protocol.Problem {
 		Samples:       p.Samples,
 		TimeLimitMS:   p.TimeLimitMS,
 		MemoryLimitMB: p.MemoryLimitMB,
-		Languages:     p.Languages,
 	}
 }
 
@@ -104,9 +102,6 @@ func (p *Problem) normalize() {
 	if p.Difficulty < 1 || p.Difficulty > 5 {
 		p.Difficulty = 2
 	}
-	if len(p.Languages) == 0 {
-		p.Languages = []string{protocol.LangCPP, protocol.LangC, protocol.LangPython}
-	}
 	// A negative or absurd tolerance would silently accept anything.
 	if p.FloatEps < 0 || p.FloatEps > 1 {
 		p.FloatEps = 0
@@ -128,12 +123,12 @@ func (s *Store) CreateProblem(ctx context.Context, p *Problem) (int64, error) {
 	now := NowMS()
 	res, err := s.exec(ctx, `
 		INSERT INTO problems(title, description_md, input_desc, output_desc, samples_json,
-		  time_limit_ms, memory_limit_mb, difficulty, tags, languages, score_mode,
+		  time_limit_ms, memory_limit_mb, difficulty, tags, score_mode,
 		  float_eps, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Title, p.DescriptionMD, p.InputDesc, p.OutputDesc, string(samples),
 		p.TimeLimitMS, p.MemoryLimitMB, p.Difficulty,
-		strings.Join(p.Tags, ","), strings.Join(p.Languages, ","), p.ScoreMode,
+		strings.Join(p.Tags, ","), p.ScoreMode,
 		p.FloatEps, now, now)
 	if err != nil {
 		return 0, err
@@ -155,11 +150,11 @@ func (s *Store) UpdateProblem(ctx context.Context, p *Problem) error {
 	res, err := s.exec(ctx, `
 		UPDATE problems SET title=?, description_md=?, input_desc=?, output_desc=?,
 		  samples_json=?, time_limit_ms=?, memory_limit_mb=?, difficulty=?, tags=?,
-		  languages=?, score_mode=?, float_eps=?, updated_at=?
+		  score_mode=?, float_eps=?, updated_at=?
 		WHERE id=?`,
 		p.Title, p.DescriptionMD, p.InputDesc, p.OutputDesc, string(samples),
 		p.TimeLimitMS, p.MemoryLimitMB, p.Difficulty,
-		strings.Join(p.Tags, ","), strings.Join(p.Languages, ","), p.ScoreMode,
+		strings.Join(p.Tags, ","), p.ScoreMode,
 		p.FloatEps, NowMS(), p.ID)
 	if err != nil {
 		return err
@@ -172,16 +167,16 @@ func (s *Store) UpdateProblem(ctx context.Context, p *Problem) error {
 
 const problemCols = `p.id, p.title, p.description_md, p.input_desc, p.output_desc,
 	p.samples_json, p.time_limit_ms, p.memory_limit_mb, p.difficulty, p.tags,
-	p.languages, p.score_mode, p.float_eps, p.created_at, p.updated_at,
+	p.score_mode, p.float_eps, p.created_at, p.updated_at,
 	(SELECT COUNT(*) FROM testcases t WHERE t.problem_id=p.id),
 	(SELECT COALESCE(SUM(t.score),0) FROM testcases t WHERE t.problem_id=p.id)`
 
 func scanProblem(sc interface{ Scan(...any) error }) (*Problem, error) {
 	var p Problem
-	var samples, tags, langs string
+	var samples, tags string
 	err := sc.Scan(&p.ID, &p.Title, &p.DescriptionMD, &p.InputDesc, &p.OutputDesc,
 		&samples, &p.TimeLimitMS, &p.MemoryLimitMB, &p.Difficulty, &tags,
-		&langs, &p.ScoreMode, &p.FloatEps, &p.CreatedAt, &p.UpdatedAt,
+		&p.ScoreMode, &p.FloatEps, &p.CreatedAt, &p.UpdatedAt,
 		&p.CaseCount, &p.CaseScore)
 	if err != nil {
 		return nil, err
@@ -193,7 +188,6 @@ func scanProblem(sc interface{ Scan(...any) error }) (*Problem, error) {
 		p.Samples = []protocol.Sample{}
 	}
 	p.Tags = splitCSV(tags)
-	p.Languages = splitCSV(langs)
 	return &p, nil
 }
 

@@ -392,6 +392,34 @@ func (s *Server) handleSetExamState(w http.ResponseWriter, r *http.Request) {
 	s.handleGetExam(w, r)
 }
 
+// handleSetExamLanguages changes which languages this exam accepts. Separate
+// from the create call because a teacher decides 「这场改用 Python」 late often
+// enough that rebuilding the exam to change it would be absurd.
+func (s *Server) handleSetExamLanguages(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_id", "考试 ID 无效")
+		return
+	}
+	var body struct {
+		Languages []string `json:"languages"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求格式错误")
+		return
+	}
+	langs, err := s.st.SetExamLanguages(r.Context(), id, body.Languages)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "考试不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.audit(r, "exam.languages", fmt.Sprint(id), map[string]any{"languages": langs})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "languages": langs})
+}
+
 func (s *Server) handleSetExamPaper(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {

@@ -91,6 +91,18 @@ const (
 	LangPython = "python"
 )
 
+// AllLanguages is the full set, and what an exam that names none means.
+//
+// Which languages a student may answer in belongs to the exam, not to the
+// problem: 「这是一场 C++ 上机考」 is a fact about the session, and the same
+// A+B 题 is used in the C++ exam and the Python one. Hanging it off the
+// problem meant the teacher had to remember to tick the right boxes on every
+// problem, and a problem written for one course could not be reused in
+// another without editing it.
+func AllLanguages() []string {
+	return []string{LangCPP, LangC, LangPython}
+}
+
 // Event severities.
 const (
 	SevInfo  = "info"
@@ -330,7 +342,6 @@ type Problem struct {
 	Samples       []Sample `json:"samples"`
 	TimeLimitMS   int      `json:"time_limit_ms"`
 	MemoryLimitMB int      `json:"memory_limit_mb"`
-	Languages     []string `json:"languages"`
 }
 
 type PaperItem struct {
@@ -342,12 +353,15 @@ type PaperItem struct {
 
 type PaperResponse struct {
 	Envelope
-	PaperID  int64       `json:"paper_id"`
-	Locked   bool        `json:"locked"` // exam not open yet: bodies withheld
-	Reason   string      `json:"reason"`
-	Items    []PaperItem `json:"items"`
-	Deadline *int64      `json:"deadline"`
-	Drafts   []Draft     `json:"drafts"` // last known code, for crash recovery
+	PaperID int64       `json:"paper_id"`
+	Locked  bool        `json:"locked"` // exam not open yet: bodies withheld
+	Reason  string      `json:"reason"`
+	Items   []PaperItem `json:"items"`
+	// Languages the student may answer in, for every problem on this paper:
+	// it is the exam's setting, not each problem's.
+	Languages []string `json:"languages"`
+	Deadline  *int64   `json:"deadline"`
+	Drafts    []Draft  `json:"drafts"` // last known code, for crash recovery
 }
 
 // Draft lets a restarted client recover whatever the server last accepted.

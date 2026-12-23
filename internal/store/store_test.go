@@ -55,7 +55,6 @@ func TestProblemRoundTrip(t *testing.T) {
 		DescriptionMD: "求和",
 		Samples:       []protocol.Sample{{Input: "1 2", Output: "3"}},
 		Tags:          []string{"入门", "顺序"},
-		Languages:     []string{"cpp", "python"},
 	}
 	id, err := s.CreateProblem(ctx, p)
 	if err != nil {
@@ -454,8 +453,7 @@ func TestDataDirSurvivesBeingMoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
-		Languages: []string{"cpp"}}
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256}
 	if _, err := st.CreateProblem(ctx, p); err != nil {
 		t.Fatal(err)
 	}
@@ -543,8 +541,7 @@ func TestRepairsAbsolutePathsFromOlderBuilds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
-		Languages: []string{"cpp"}}
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256}
 	if _, err := st.CreateProblem(ctx, p); err != nil {
 		t.Fatal(err)
 	}
@@ -660,8 +657,7 @@ func TestLooksAbsolute(t *testing.T) {
 func seedProblemWithCases(t *testing.T, st *Store, in, out string) int64 {
 	t.Helper()
 	ctx := context.Background()
-	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256,
-		Languages: []string{"cpp"}}
+	p := &Problem{Title: "A+B", TimeLimitMS: 1000, MemoryLimitMB: 256}
 	if _, err := st.CreateProblem(ctx, p); err != nil {
 		t.Fatal(err)
 	}

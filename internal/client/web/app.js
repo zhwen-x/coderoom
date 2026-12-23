@@ -314,8 +314,9 @@ function selectProblem(id) {
   if (S.current && S.dirty) saveDraft();
   S.current = id;
   const draft = S.st.drafts[String(id)];
-  const item = (S.st.paper?.items || []).find((i) => i.problem_id === id);
-  const allowed = item?.problem?.languages || ['cpp'];
+  // The exam decides which languages are on offer, not the problem: the same
+  // problem is used in the C++ exam and in the Python one.
+  const allowed = S.st.paper?.languages?.length ? S.st.paper.languages : ['cpp'];
 
   const sel = $('#ed-lang');
   sel.replaceChildren(...allowed.map((l) => el('option', { value: l }, LANG_LABEL[l] || l)));
@@ -384,7 +385,8 @@ function renderMain() {
         el('span', { class: 'tag' }, `${item.score} 分`),
         el('span', { class: 'tag' }, `时限 ${p.time_limit_ms} ms`),
         el('span', { class: 'tag' }, `内存 ${p.memory_limit_mb} MB`),
-        el('span', { class: 'tag' }, (p.languages || []).map((l) => LANG_LABEL[l] || l).join(' / '))),
+        el('span', { class: 'tag' }, (S.st.paper?.languages || [])
+          .map((l) => LANG_LABEL[l] || l).join(' / '))),
       el('div', { html: md(p.description_md) }),
       p.input_desc ? el('div', {}, el('h3', {}, '输入格式'), el('div', { html: md(p.input_desc) })) : null,
       p.output_desc ? el('div', {}, el('h3', {}, '输出格式'), el('div', { html: md(p.output_desc) })) : null,

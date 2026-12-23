@@ -267,6 +267,11 @@ async function refreshExams() {
   examContext();
 }
 
+// Languages a student may answer in. Kept in this order everywhere so the
+// checkboxes, the tags and the stored value all read the same way.
+const LANG_IDS = ['cpp', 'c', 'python'];
+const LANG_LABEL = { cpp: 'C++', c: 'C', python: 'Python' };
+
 const STATE_LABEL = {
   draft: '草稿', published: '已发布', running: '进行中',
   ended: '已结束', judging: '判题中', graded: '已评分',
@@ -359,6 +364,7 @@ function examControlPanel() {
       ? '结束时自动提交未交的代码：开。写了代码但没点提交的题目会用最后一次快照补交并判题，成绩单上标明为自动补交。'
       : '结束时自动提交未交的代码：关。写了代码却没点提交的学生会列在「对账」里，由教师逐人决定。'),
     examTiming(e),
+    examLanguages(e),
     policyRow(e),
   );
   api(`/exams/${e.id}`).then((d) => {
@@ -385,6 +391,41 @@ function examControlPanel() {
       ))))));
   }).catch(() => {});
   return box;
+}
+
+// examLanguages is the per-exam language set, editable after the exam exists.
+//
+// Changeable late on purpose: 「这场改用 Python」 is a normal thing to decide
+// after the exam has been created, and the alternative - rebuilding the whole
+// exam to change one checkbox - is the kind of friction that makes a teacher
+// give up and let students submit anything.
+function examLanguages(e) {
+  const avail = (S.system || {}).available || {};
+  const boxes = LANG_IDS.map((l) => {
+    const cb = el('input', { type: 'checkbox' });
+    cb.checked = (e.languages || LANG_IDS).includes(l);
+    cb._lang = l;
+    return el('label', { class: 'row', title: avail[l] ? '' : '本机没有这种语言的编译器' },
+      cb, LANG_LABEL[l] || l, avail[l] ? null : el('span', { class: 'warn' }, '(判不了)'));
+  });
+  const save = async () => {
+    const chosen = boxes.map((b) => b.querySelector('input'))
+      .filter((c) => c.checked).map((c) => c._lang);
+    if (!chosen.length) return toast('请至少选择一种编程语言', true);
+    try {
+      await api(`/exams/${e.id}/languages`, {
+        method: 'PUT', body: JSON.stringify({ languages: chosen }),
+      });
+      await refreshExams();
+      render();
+      toast('本场语言已改为 ' + chosen.map((l) => LANG_LABEL[l] || l).join(' / '));
+    } catch (err) { toast(err.message, true); }
+  };
+  return el('div', { class: 'row' },
+    el('strong', {}, '编程语言'),
+    ...boxes,
+    el('button', { onclick: save }, '保存'),
+    el('span', { class: 'muted small' }, '学生只能用勾上的语言作答；语言跟着这一场走，不跟着题目'));
 }
 
 // examTiming spells out when this exam ends, which the page never used to say
@@ -615,6 +656,20 @@ async function openExamEditor() {
   // in into something they are graded on, and that has to be a decision the
   // teacher made rather than one they inherited.
   const autoSubmit = el('input', { type: 'checkbox' });
+  // Which languages students may answer in belongs to the session, not to each
+  // problem: the same A+B is used in the C++ exam and in the Python one.
+  // Pre-checked from what this server can actually judge, so a teacher cannot
+  // quietly offer a language the machine has no compiler for.
+  const avail = (S.system || {}).available || {};
+  const judgeable = LANG_IDS.filter((l) => avail[l]);
+  const langBoxes = LANG_IDS.map((l) => {
+    const cb = el('input', { type: 'checkbox' });
+    cb.checked = judgeable.length ? judgeable.includes(l) : true;
+    cb._lang = l;
+    return el('label', { class: 'row' }, cb, LANG_LABEL[l] || l);
+  });
+  const chosenLangs = () => langBoxes.map((b) => b.querySelector('input'))
+    .filter((c) => c.checked).map((c) => c._lang);
 
   // Problems come either from a hand-picked list or from a template. Only a
   // template can produce a different paper per student, because each draw
@@ -669,6 +724,13 @@ async function openExamEditor() {
       el('label', { class: 'row' }, rejudge, '允许重复提交'),
     ),
     el('div', {},
+      el('div', { class: 'muted' }, '本场允许的编程语言'),
+      el('div', { class: 'row' }, langBoxes),
+      el('div', { class: 'muted small' },
+        '语言跟着这一场走，不跟着题目：同一道题可以用在 C++ 的考试里，也可以用在' +
+        'Python 的练习里。默认勾上的是本机判得了的语言。'),
+    ),
+    el('div', {},
       el('label', { class: 'row' }, autoSubmit, '结束时自动提交未交的代码'),
       el('div', { class: 'muted small' },
         '考试结束时，把每个学生「写了代码但没点提交」的题目用他们的最后一次' +
@@ -684,6 +746,7 @@ async function openExamEditor() {
       class: 'primary',
       onclick: async () => {
         if (!name.value.trim()) return toast('请填写名称', true);
+        if (!chosenLangs().length) return toast('请至少选择一种编程语言', true);
         const useTemplate = source.value === 'template';
         const items = useTemplate
           ? []
@@ -701,6 +764,7 @@ async function openExamEditor() {
               roster_required: roster.checked,
               allow_rejudge: rejudge.checked,
               auto_submit_on_end: autoSubmit.checked,
+              languages: chosenLangs(),
               show_results: type.value === 'practice',
               state: 'draft',
               paper_template_id: useTemplate ? Number(tplSel.value) : null,
@@ -729,7 +793,6 @@ async function viewProblems() {
     el('td', { class: 'num' }, p.memory_limit_mb + 'MB'),
     el('td', { class: 'num' },
       p.case_count ? `${p.case_count} (${p.case_score}分)` : el('span', { class: 'warn' }, '0 ⚠')),
-    el('td', {}, (p.languages || []).join(' / ')),
     el('td', { class: 'row' },
       el('button', { onclick: () => openProblemEditor(p.id) }, '编辑'),
       el('button', { onclick: () => openTestcaseEditor(p.id, p.title) }, '测试数据'),
@@ -751,7 +814,7 @@ async function viewProblems() {
     S.problems.length
       ? el('div', { class: 'scroll' }, el('table', {},
           el('thead', {}, el('tr', {},
-            ...['ID', '标题', '时限', '内存', '测试点', '语言', '操作'].map((h) => el('th', {}, h)))),
+            ...['ID', '标题', '时限', '内存', '测试点', '操作'].map((h) => el('th', {}, h)))),
           el('tbody', {}, rows)))
       : el('div', { class: 'empty' }, '题库为空，点击「新建题目」。')));
 }
@@ -760,7 +823,7 @@ async function openProblemEditor(id) {
   const p = id ? await api(`/problems/${id}`) : {
     title: '', description_md: '', input_desc: '', output_desc: '', samples: [],
     time_limit_ms: 1000, memory_limit_mb: 256, difficulty: 2, tags: [],
-    languages: ['cpp', 'c', 'python'], score_mode: 'sum',
+    score_mode: 'sum',
   };
 
   const f = {
@@ -784,13 +847,6 @@ async function openProblemEditor(id) {
   f.desc.value = p.description_md || '';
   f.inDesc.value = p.input_desc || '';
   f.outDesc.value = p.output_desc || '';
-
-  const langs = ['cpp', 'c', 'python'].map((l) => {
-    const cb = el('input', { type: 'checkbox' });
-    cb.checked = (p.languages || []).includes(l);
-    cb._lang = l;
-    return el('label', { class: 'row' }, cb, l);
-  });
 
   const samples = el('div', { class: 'caselist' });
   const addSample = (input = '', output = '', note = '') => {
@@ -824,7 +880,6 @@ async function openProblemEditor(id) {
       '答案是小数的题目要选浮点容差，否则学生多输出或少输出一位小数就全判错。' +
       '容差同时按绝对与相对误差判断，所以数值很大或接近 0 时都不会误杀；' +
       '非数字部分仍然严格比对。'),
-    el('div', {}, el('div', { class: 'muted' }, '允许的语言'), el('div', { class: 'row' }, langs)),
     el('div', {},
       el('div', { class: 'row' }, el('h3', {}, '样例'), el('button', { onclick: () => addSample() }, '添加样例')),
       samples),
@@ -833,9 +888,7 @@ async function openProblemEditor(id) {
     el('button', {
       class: 'primary',
       onclick: async () => {
-        const chosen = langs.map((l) => l.querySelector('input')).filter((c) => c.checked).map((c) => c._lang);
         if (!f.title.value.trim()) return toast('请填写标题', true);
-        if (!chosen.length) return toast('请至少选择一种语言', true);
         const body = {
           title: f.title.value.trim(),
           description_md: f.desc.value,
@@ -846,7 +899,7 @@ async function openProblemEditor(id) {
           difficulty: Number(f.diff.value),
           float_eps: Number(f.eps.value),
           tags: f.tags.value.split(',').map((t) => t.trim()).filter(Boolean),
-          languages: chosen, score_mode: f.mode.value,
+          score_mode: f.mode.value,
         };
         try {
           if (id) await api(`/problems/${id}`, { method: 'PUT', body: JSON.stringify(body) });

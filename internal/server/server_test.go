@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -770,5 +771,87 @@ func TestSystemPanelReportsSandboxAndStandards(t *testing.T) {
 	h.mustJSON(status, raw, &sys)
 	if sys.Options.CPPStd != judge.DefaultOptions().CPPStd {
 		t.Errorf("bad standard was stored: %s", sys.Options.CPPStd)
+	}
+}
+
+// 语言跟着这一场走，不跟着题目：同一道题既能出现在 C++ 的考试里，也能出现在
+// Python 的练习里，教师不必为此把题目改一遍。
+func TestLanguageFollowsTheExamNotTheProblem(t *testing.T) {
+	h := newHarness(t)
+	problemID, _ := h.seedExam()
+
+	mkExam := func(name string, langs []string) store.Exam {
+		t.Helper()
+		var e store.Exam
+		status, raw := h.do(http.MethodPost, "/api/teacher/exams", map[string]any{
+			"name": name, "type": "practice", "state": "running",
+			"languages": langs,
+			"items":     []map[string]any{{"problem_id": problemID, "score": 100}},
+		}, true)
+		h.mustJSON(status, raw, &e)
+		return e
+	}
+	cppOnly := mkExam("C++ 上机", []string{"cpp"})
+	pyOnly := mkExam("Python 上机", []string{"python"})
+
+	submit := func(examID int64, no, lang string) (int, []byte) {
+		t.Helper()
+		h.login(examID, no, "学生"+no, "")
+		return h.do(http.MethodPost, "/api/client/submit", protocol.SubmitRequest{
+			ProblemID: problemID, Language: lang, Code: "x",
+		}, false)
+	}
+
+	// 同一道题：C++ 那场收 cpp 拒 python，Python 那场反过来。
+	if status, raw := submit(cppOnly.ID, "2301", "cpp"); status != http.StatusOK {
+		t.Errorf("C++ 场拒绝了 cpp: %d %s", status, raw)
+	}
+	if status, raw := submit(cppOnly.ID, "2302", "python"); status == http.StatusOK {
+		t.Errorf("C++ 场接受了 python: %s", raw)
+	}
+	if status, raw := submit(pyOnly.ID, "2303", "python"); status != http.StatusOK {
+		t.Errorf("Python 场拒绝了 python: %d %s", status, raw)
+	}
+	if status, raw := submit(pyOnly.ID, "2304", "cpp"); status == http.StatusOK {
+		t.Errorf("Python 场接受了 cpp: %s", raw)
+	}
+
+	// 学生端拿到的也是这一场的语言，而不是题目的。
+	h.login(cppOnly.ID, "2305", "张三", "")
+	var paper protocol.PaperResponse
+	status, raw := h.do(http.MethodGet, "/api/client/paper", nil, false)
+	h.mustJSON(status, raw, &paper)
+	if len(paper.Languages) != 1 || paper.Languages[0] != protocol.LangCPP {
+		t.Errorf("试卷里的语言 = %v，应为 [cpp]", paper.Languages)
+	}
+
+	// 开考后还能改：教师临时决定这场改用 Python。
+	status, raw = h.do(http.MethodPut, "/api/teacher/exams/"+itoa(cppOnly.ID)+"/languages",
+		map[string]any{"languages": []string{"python"}}, true)
+	h.mustJSON(status, raw, nil)
+	if status, raw := submit(cppOnly.ID, "2306", "python"); status != http.StatusOK {
+		t.Errorf("改成 Python 之后仍拒绝 python: %d %s", status, raw)
+	}
+}
+
+// 没设语言的场次（包括这个设定出现之前建的）照旧接受三种语言，不会把人挡在外面。
+func TestExamWithoutLanguagesAcceptsAll(t *testing.T) {
+	h := newHarness(t)
+	problemID, examID := h.seedExam() // 没传 languages
+
+	var e store.Exam
+	status, raw := h.do(http.MethodGet, "/api/teacher/exams/"+itoa(examID), nil, true)
+	h.mustJSON(status, raw, &e)
+	if len(e.Languages) != 3 {
+		t.Errorf("未设定时应视为全部允许，得到 %v", e.Languages)
+	}
+	for i, lang := range []string{"cpp", "c", "python"} {
+		h.login(examID, fmt.Sprintf("24%02d", i), "学生", "")
+		status, raw := h.do(http.MethodPost, "/api/client/submit", protocol.SubmitRequest{
+			ProblemID: problemID, Language: lang, Code: "x",
+		}, false)
+		if status != http.StatusOK {
+			t.Errorf("未设定语言的场次拒绝了 %s: %d %s", lang, status, raw)
+		}
 	}
 }
