@@ -323,9 +323,15 @@ function examControlPanel() {
     // 全部重判 lands an exam in 判题中, right next to these two buttons.
     if ((state === 'published' || state === 'running') && HAS_RUN[e.state]) {
       const what = state === 'running' ? '开考' : '发布';
-      if (!confirm(`「${e.name}」已经考过一轮（当前${STATE_LABEL[e.state] || e.state}）。`
-        + `${what}会把它重新开放给学生，并清掉原来的开始和结束时间，重新计时。`
-        + '已有的提交和成绩不受影响。确定要重开吗？')) return;
+      // Two different things wear the same clock-clearing rule, so they get
+      // two different warnings. Calling a 进行中 exam 「已经考过一轮」 would be
+      // wrong, and it is the more alarming of the two: the students are in it.
+      const why = e.state === 'running'
+        ? `「${e.name}」正在进行中，学生还在答题。${what}会打断这一轮，`
+          + '并清掉本轮的开考时间，下次开考重新计时。'
+        : `「${e.name}」已经考过一轮（当前${STATE_LABEL[e.state] || e.state}）。`
+          + `${what}会把它重新开放给学生，并清掉上一轮的开考与结束时间，重新计时。`;
+      if (!confirm(why + '已有的提交和成绩不受影响。确定吗？')) return;
     }
     try {
       await api(`/exams/${e.id}/state`, { method: 'POST', body: JSON.stringify({ state }) });
