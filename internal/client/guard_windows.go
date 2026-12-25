@@ -58,8 +58,14 @@ type winEnforcer struct{}
 // when it is not - and they would find out only afterwards, from the results.
 func (w *winEnforcer) available() (bool, string) {
 	if !isElevated() {
+		// The exe's manifest asks for the highest rights this account has, so
+		// reaching here means the account has none to give: the student is a
+		// standard user. Telling them to right-click and 「以管理员身份运行」
+		// would be useless advice - that asks for a password they do not have
+		// - so the advice is aimed at whoever built the lab image instead.
 		return false, "客户端没有管理员权限，无法执行禁用 U 盘 / 断网等管控操作。" +
-			"请以管理员身份运行学生端，或在机房镜像中将其配置为管理员启动。"
+			"本程序启动时已经申请过管理员权限，说明当前登录的账户本身不是管理员：" +
+			"请用管理员账户登录，或在机房镜像里把学生端配置为以管理员身份启动。"
 	}
 	// Prove it rather than assume it: an elevated token still fails if group
 	// policy has locked the key, and finding that out at apply time means
