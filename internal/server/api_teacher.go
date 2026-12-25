@@ -291,7 +291,181 @@ func (s *Server) handleCreateExam(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, e)
 }
 
-// examDetail bundles everything the teacher's exam page needs in one request.
+type examUpdatePayload struct {
+	store.Exam
+	// Items nil means "leave the paper alone"; see store.ExamEdit.
+	Items *[]store.PaperItemInput `json:"items"`
+	// Force confirms an edit the server refused once because it would zero
+	// work students have already handed in. The refusal names what is at
+	// stake; the decision is the teacher's, so it is taken in their UI and
+	// sent back here rather than guessed at either end.
+	Force bool `json:"force"`
+}
+
+// handleUpdateExam changes an exam that already exists, paper included.
+//
+// Without it the only way to fix a wrong 时长, a typo in the name or a
+// mis-picked question was to delete the exam and build it again - which on an
+// exam that has already run means deleting the submissions with it.
+func (s *Server) handleUpdateExam(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_id", "考试 ID 无效")
+		return
+	}
+	var payload examUpdatePayload
+	if err := readJSON(r, &payload); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(payload.Name) == "" {
+		writeError(w, http.StatusBadRequest, "missing_name", "名称不能为空")
+		return
+	}
+	cur, err := s.st.GetExam(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "考试不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if payload.PerStudentPaper && payload.PaperTemplateID == nil {
+		writeError(w, http.StatusBadRequest, "no_template", "「每人一卷」需要先选择组卷模板")
+		return
+	}
+	if payload.Items != nil && len(*payload.Items) == 0 && payload.PaperTemplateID == nil {
+		writeError(w, http.StatusBadRequest, "no_items", "请选择题目或指定组卷模板")
+		return
+	}
+
+	// Changing where the paper comes from after students have drawn theirs
+	// would leave the room sitting two different exams: the ones already
+	// logged in keep the paper they drew, and nothing re-draws it for them.
+	sourceChanged := payload.PerStudentPaper != cur.PerStudentPaper ||
+		!sameTemplate(payload.PaperTemplateID, cur.PaperTemplateID)
+	if sourceChanged {
+		n, err := s.st.CountSessions(r.Context(), id)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if n > 0 {
+			writeError(w, http.StatusConflict, "paper_source_locked",
+				fmt.Sprintf("已经有 %d 名学生登录过这一场，不能再改「题目来源」"+
+					"（手动选题 / 组卷模板 / 每人一卷）。"+
+					"已登录的学生保留他们抽到的那套卷，改来源只会让同一场里出现两种卷。"+
+					"要换来源请新建一场。", n))
+			return
+		}
+	}
+
+	// A per-student paper is drawn per login and never read from the class
+	// paper, so writing one here would look like it worked and change nothing.
+	if payload.Items != nil && len(*payload.Items) > 0 && payload.PerStudentPaper {
+		writeError(w, http.StatusBadRequest, "per_student_paper",
+			"本场是「每人一卷」，题目由组卷模板在学生登录时各自抽取，"+
+				"不能在这里直接指定题目。要改出题规则请到「组卷」里改模板。")
+		return
+	}
+
+	if payload.Items != nil && !payload.Force {
+		dropped, err := s.droppedWithWork(r.Context(), id, *payload.Items)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if len(dropped) > 0 {
+			writeJSONError(w, http.StatusConflict, "drops_graded_work",
+				"这次改动会把已经有学生作答的题目从试卷上拿掉，请确认后再提交。",
+				map[string]any{"dropped": dropped})
+			return
+		}
+	}
+
+	ed := store.ExamEdit{
+		Name:            strings.TrimSpace(payload.Name),
+		Type:            payload.Type,
+		DurationMin:     payload.DurationMin,
+		RosterRequired:  payload.RosterRequired,
+		Passcode:        strings.TrimSpace(payload.Passcode),
+		AllowRejudge:    payload.AllowRejudge,
+		AutoSubmitOnEnd: payload.AutoSubmitOnEnd,
+		PaperTemplateID: payload.PaperTemplateID,
+		PerStudentPaper: payload.PerStudentPaper,
+		Items:           payload.Items,
+	}
+	updated, err := s.st.UpdateExam(r.Context(), id, ed)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "考试不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	detail := map[string]any{"name": updated.Name, "type": updated.Type}
+	if payload.Items != nil {
+		detail["items"] = len(*payload.Items)
+	}
+	if cur.ShowResults && !updated.ShowResults {
+		detail["results_hidden"] = true
+	}
+	s.audit(r, "exam.update", fmt.Sprint(id), detail)
+	s.handleGetExam(w, r)
+}
+
+func sameTemplate(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// droppedProblem is one question an edit would take off the paper although
+// students have already handed work in for it.
+type droppedProblem struct {
+	ProblemID   int64  `json:"problem_id"`
+	Title       string `json:"title"`
+	Submissions int    `json:"submissions"`
+}
+
+// droppedWithWork lists the questions that are on the paper now, have
+// submissions, and would not be on the paper after this edit.
+func (s *Server) droppedWithWork(ctx context.Context, examID int64,
+	items []store.PaperItemInput) ([]droppedProblem, error) {
+
+	counts, err := s.st.FinalSubmissionCounts(ctx, examID)
+	if err != nil {
+		return nil, err
+	}
+	if len(counts) == 0 {
+		return nil, nil
+	}
+	keep := map[int64]bool{}
+	for _, it := range items {
+		keep[it.ProblemID] = true
+	}
+	paper, err := s.st.PaperForStudent(ctx, examID, "")
+	if err != nil {
+		// No paper to drop anything from.
+		return nil, nil
+	}
+	var out []droppedProblem
+	for _, it := range paper.Items {
+		if keep[it.ProblemID] || counts[it.ProblemID] == 0 {
+			continue
+		}
+		d := droppedProblem{ProblemID: it.ProblemID, Submissions: counts[it.ProblemID]}
+		if p, err := s.st.GetProblem(ctx, it.ProblemID); err == nil {
+			d.Title = p.Title
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// examDetail bundles everything the teacher's exam page needs in one request.// examDetail bundles everything the teacher's exam page needs in one request.
 type examDetail struct {
 	*store.Exam
 	Items []examDetailItem `json:"items"`
@@ -433,6 +607,21 @@ func (s *Server) handleSetExamPaper(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(items) == 0 {
 		writeError(w, http.StatusBadRequest, "no_items", "请至少选择一道题目")
+		return
+	}
+	// Same guard as the full edit. Two ways to replace a paper must not mean
+	// one that warns and one that does not: this endpoint takes a bare array
+	// and has nowhere to put a force flag, so it refuses outright and points
+	// at the one that can ask.
+	dropped, err := s.droppedWithWork(r.Context(), id, items)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if len(dropped) > 0 {
+		writeJSONError(w, http.StatusConflict, "drops_graded_work",
+			"这次改动会把已经有学生作答的题目从试卷上拿掉，请在「修改信息/题目」里确认后再提交。",
+			map[string]any{"dropped": dropped})
 		return
 	}
 	if err := s.st.ReplaceClassPaper(r.Context(), id, items); err != nil {

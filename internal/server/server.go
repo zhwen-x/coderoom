@@ -231,6 +231,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /api/teacher/exams", s.admin(s.handleListExams))
 	mux.HandleFunc("POST /api/teacher/exams", s.admin(s.handleCreateExam))
 	mux.HandleFunc("GET /api/teacher/exams/{id}", s.admin(s.handleGetExam))
+	mux.HandleFunc("PUT /api/teacher/exams/{id}", s.admin(s.handleUpdateExam))
 	mux.HandleFunc("DELETE /api/teacher/exams/{id}", s.admin(s.handleDeleteExam))
 	mux.HandleFunc("POST /api/teacher/exams/{id}/state", s.admin(s.handleSetExamState))
 	mux.HandleFunc("PUT /api/teacher/exams/{id}/paper", s.admin(s.handleSetExamPaper))
@@ -349,6 +350,19 @@ func jsonLine(v any) (string, error) {
 
 func writeError(w http.ResponseWriter, status int, code, detail string) {
 	writeJSON(w, status, protocol.ErrorResponse{Error: code, Detail: detail})
+}
+
+// writeJSONError is writeError plus structured fields, for a refusal the UI
+// has to render rather than just print - "these questions have work on them"
+// needs the list, not a sentence about it.
+func writeJSONError(w http.ResponseWriter, status int, code, detail string, extra map[string]any) {
+	body := map[string]any{"error": code, "detail": detail}
+	for k, v := range extra {
+		if k != "error" && k != "detail" {
+			body[k] = v
+		}
+	}
+	writeJSON(w, status, body)
 }
 
 func readJSON(r *http.Request, v any) error {

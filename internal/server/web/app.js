@@ -79,7 +79,16 @@ async function api(path, opts = {}) {
   const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = { detail: text }; }
-  if (!res.ok) throw new Error((body && (body.detail || body.error)) || `HTTP ${res.status}`);
+  if (!res.ok) {
+    // The message is what every caller shows in a toast; the code and the body
+    // ride along for the few that have to act on a specific refusal rather
+    // than just report it - see the paper edit that drops graded work.
+    const err = new Error((body && (body.detail || body.error)) || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = (body && body.error) || '';
+    err.body = body || {};
+    throw err;
+  }
   return body;
 }
 
@@ -252,6 +261,19 @@ function examUnderwayNow() {
   return !!e && (e.state === 'published' || e.state === 'running');
 }
 
+// paperVisibleNow mirrors the server's Exam.PaperUnlocked: a practice hands the
+// paper out as soon as it is published, an exam withholds it until 开考.
+//
+// Not examUnderwayNow(), which is true for 已发布 as well and would tell a
+// teacher their exam is 「正在进行中」 when nobody has seen a question yet. The
+// thing that makes editing questions risky is students having the paper, and
+// that is a different line.
+function paperVisibleNow(e) {
+  if (!e) return false;
+  if (e.state === 'running') return true;
+  return e.type === 'practice' && e.state === 'published';
+}
+
 function examContext() {
   const e = S.exams.find((x) => x.id === S.examId);
   $('#ctx').textContent = e
@@ -297,7 +319,7 @@ function viewExams() {
     el('div', { class: 'panel' },
       el('div', { class: 'row' },
         el('h2', {}, '考试 / 练习'),
-        el('button', { class: 'primary', onclick: openExamEditor }, '新建'),
+        el('button', { class: 'primary', onclick: () => openExamEditor() }, '新建'),
         el('button', { onclick: async () => { await refreshExams(); render(); } }, '刷新'),
       ),
       S.exams.length
@@ -347,6 +369,7 @@ function examControlPanel() {
       el('button', { onclick: () => setState('published'), disabled: e.state === 'published' }, '发布(允许登录)'),
       el('button', { class: 'primary', onclick: () => setState('running'), disabled: e.state === 'running' }, '开考(下发题面)'),
       el('button', { onclick: () => setState('ended') }, '结束'),
+      el('button', { onclick: () => openExamEditor(e) }, '修改信息/题目'),
       el('button', {
         onclick: async () => {
           try {
@@ -675,26 +698,39 @@ function openPolicyEditor(e) {
   ]);
 }
 
-async function openExamEditor() {
+// openExamEditor is both the 新建 dialog and the 修改 dialog.
+//
+// One function on purpose: two of them drift, and the half that drifts is
+// always the editor - a field gets added to creation and silently cannot be
+// changed afterwards, which is how this needed writing in the first place.
+// `edit` is the exam being changed, or null when creating one.
+async function openExamEditor(edit) {
   const [problems, templates] = await Promise.all([api('/problems'), api('/templates')]);
   S.problems = problems;
   if (!problems.length) {
     toast('请先在「题库」中创建题目', true);
     return;
   }
-  const name = el('input', { value: '' });
+  // The list view carries the exam's own fields but not its questions, so the
+  // paper is fetched here rather than guessed at.
+  const cur = edit ? await api(`/exams/${edit.id}`) : null;
+
+  const name = el('input', { value: cur ? cur.name : '' });
   const type = el('select', {},
     el('option', { value: 'practice' }, '练习（即时判题，可多次重提）'),
     el('option', { value: 'exam' }, '考试（成绩需教师公布）'));
-  const duration = el('input', { type: 'number', value: '0', min: '0' });
-  const passcode = el('input', { value: '' });
+  if (cur) type.value = cur.type;
+  const duration = el('input', { type: 'number', value: cur ? String(cur.duration_min || 0) : '0', min: '0' });
+  const passcode = el('input', { value: cur ? (cur.passcode || '') : '' });
   const roster = el('input', { type: 'checkbox' });
+  roster.checked = !!(cur && cur.roster_required);
   const rejudge = el('input', { type: 'checkbox' });
-  rejudge.checked = true;
+  rejudge.checked = cur ? !!cur.allow_rejudge : true;
   // Off by default: promoting a draft turns something a student did not hand
   // in into something they are graded on, and that has to be a decision the
   // teacher made rather than one they inherited.
   const autoSubmit = el('input', { type: 'checkbox' });
+  autoSubmit.checked = !!(cur && cur.auto_submit_on_end);
   // Which languages students may answer in belongs to the session, not to each
   // problem: the same A+B is used in the C++ exam and in the Python one.
   // Pre-checked from what this server can actually judge, so a teacher cannot
@@ -703,7 +739,11 @@ async function openExamEditor() {
   const judgeable = LANG_IDS.filter((l) => avail[l]);
   const langBoxes = LANG_IDS.map((l) => {
     const cb = el('input', { type: 'checkbox' });
-    cb.checked = judgeable.length ? judgeable.includes(l) : true;
+    // An existing exam keeps what it has; a new one starts from what this
+    // machine can actually judge.
+    cb.checked = cur
+      ? (cur.languages || LANG_IDS).includes(l)
+      : (judgeable.length ? judgeable.includes(l) : true);
     cb._lang = l;
     return el('label', { class: 'row' }, cb, LANG_LABEL[l] || l);
   });
@@ -720,6 +760,11 @@ async function openExamEditor() {
   const tplSel = el('select', {}, ...templates.map((t) =>
     el('option', { value: t.id }, `${t.name}（${t.items.length} 题 / ${t.total_score} 分）`)));
   const perStudent = el('input', { type: 'checkbox' });
+  if (cur) {
+    source.value = cur.paper_template_id ? 'template' : 'manual';
+    if (cur.paper_template_id) tplSel.value = String(cur.paper_template_id);
+    perStudent.checked = !!cur.per_student_paper;
+  }
 
   const picks = el('div', { class: 'caselist' });
   const addPick = (problemId = S.problems[0].id, score = 10) => {
@@ -732,7 +777,11 @@ async function openExamEditor() {
     row._get = () => ({ problem_id: Number(sel.value), score: Number(sc.value) });
     picks.append(row);
   };
-  addPick();
+  if (cur && !cur.paper_template_id && (cur.items || []).length) {
+    cur.items.forEach((it) => addPick(it.problem_id, it.score));
+  } else {
+    addPick();
+  }
 
   const manualWrap = el('div', {},
     el('div', { class: 'row' }, el('h3', {}, '试卷题目'),
@@ -751,7 +800,20 @@ async function openExamEditor() {
   source.addEventListener('change', syncSource);
   syncSource();
 
-  showModal('新建考试 / 练习', [
+  // Said in the dialog rather than only in a confirm afterwards: these two are
+  // the consequences a teacher cannot see from the form, and both are easier
+  // to accept before typing than to undo after saving.
+  const editNotes = edit ? el('div', {},
+    el('p', { class: 'muted small' },
+      '改「分值」会按新分值重算这一场已有的成绩（按测试点得分比例折算）；' +
+      '把题目从试卷上拿掉会让那道题已有的作答在成绩单上按 0 分计——' +
+      '代码还在「提交」里，但不再计入总分。拿掉有人作答的题目时会先问一次。'),
+    paperVisibleNow(cur) ? el('p', { class: 'warn small' },
+      '学生现在已经能看到题面了。改题目会让先登录和后登录的学生看到不一样的卷，' +
+      '这时候只建议改名称、时长这类不影响答题的信息。') : null,
+  ) : null;
+
+  showModal(edit ? `修改: ${edit.name}` : '新建考试 / 练习', [
     el('div', { class: 'grid2' },
       el('label', {}, '名称', name),
       el('label', {}, '类型', type),
@@ -779,6 +841,7 @@ async function openExamEditor() {
     el('label', {}, '题目来源', source),
     manualWrap,
     templateWrap,
+    editNotes,
   ], [
     el('button', { onclick: closeModal }, '取消'),
     el('button', {
@@ -792,32 +855,80 @@ async function openExamEditor() {
           : [...picks.children].map((r) => r._get()).filter((x) => x.problem_id);
         if (!useTemplate && !items.length) return toast('请至少添加一道题目', true);
         if (useTemplate && !tplSel.value) return toast('请选择组卷模板', true);
-        try {
-          await api('/exams', {
-            method: 'POST',
-            body: JSON.stringify({
-              name: name.value.trim(),
-              type: type.value,
-              duration_min: Number(duration.value) || 0,
-              passcode: passcode.value.trim(),
-              roster_required: roster.checked,
-              allow_rejudge: rejudge.checked,
-              auto_submit_on_end: autoSubmit.checked,
-              languages: chosenLangs(),
-              show_results: type.value === 'practice',
-              state: 'draft',
-              paper_template_id: useTemplate ? Number(tplSel.value) : null,
-              per_student_paper: useTemplate && perStudent.checked,
-              items,
-            }),
+
+        const body = {
+          name: name.value.trim(),
+          type: type.value,
+          duration_min: Number(duration.value) || 0,
+          passcode: passcode.value.trim(),
+          roster_required: roster.checked,
+          allow_rejudge: rejudge.checked,
+          auto_submit_on_end: autoSubmit.checked,
+          languages: chosenLangs(),
+          paper_template_id: useTemplate ? Number(tplSel.value) : null,
+          per_student_paper: useTemplate && perStudent.checked,
+        };
+
+        if (!edit) {
+          body.show_results = type.value === 'practice';
+          body.state = 'draft';
+          body.items = items;
+          try {
+            await api('/exams', { method: 'POST', body: JSON.stringify(body) });
+            closeModal();
+            await refreshExams();
+            render();
+            toast('已创建，点击「发布」后学生即可登录');
+          } catch (err) { toast(err.message, true); }
+          return;
+        }
+
+        // A per-student paper is drawn per login, so there is no class paper
+        // to send; sending one would be refused, and rightly.
+        body.items = (useTemplate && perStudent.checked) ? null : items;
+        // Languages have their own endpoint and their own version bump, so
+        // they are saved separately rather than smuggled through this one.
+        const langs = chosenLangs();
+        const langsChanged = String(langs) !== String(cur.languages || LANG_IDS);
+
+        const save = async (force) => {
+          const saved = await api(`/exams/${edit.id}`, {
+            method: 'PUT', body: JSON.stringify({ ...body, force }),
           });
+          if (langsChanged) {
+            await api(`/exams/${edit.id}/languages`, {
+              method: 'PUT', body: JSON.stringify({ languages: langs }),
+            });
+          }
+          return saved;
+        };
+
+        try {
+          let saved;
+          try {
+            saved = await save(false);
+          } catch (err) {
+            // The server refuses once and says exactly what the edit would
+            // cost; the teacher decides, and only then does it go through.
+            if (err.code !== 'drops_graded_work') throw err;
+            const list = (err.body.dropped || [])
+              .map((d) => `  · ${d.title || '#' + d.problem_id}（已有 ${d.submissions} 份作答）`)
+              .join('\n');
+            if (!confirm(
+              `以下题目会从试卷上拿掉，但学生已经交过作答：\n\n${list}\n\n` +
+              '拿掉之后，这些作答在成绩单上按 0 分计，也不再出现在成绩表的列里；' +
+              '代码仍然保留在「提交」里，可以随时放回来。\n\n确定要拿掉吗？')) return;
+            saved = await save(true);
+          }
           closeModal();
           await refreshExams();
           render();
-          toast('已创建，点击「发布」后学生即可登录');
+          toast(cur.show_results && !saved.show_results
+            ? '已保存。练习改成考试后成绩自动转为未公布，需要时再点「公布成绩」'
+            : '已保存');
         } catch (err) { toast(err.message, true); }
       },
-    }, '创建'),
+    }, edit ? '保存' : '创建'),
   ]);
 }
 

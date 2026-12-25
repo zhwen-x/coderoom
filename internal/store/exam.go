@@ -209,7 +209,138 @@ func (s *Store) CreateExam(ctx context.Context, e *Exam, items []PaperItemInput)
 	return nil
 }
 
-// EnsurePaperForStudent returns the student's paper, drawing one from the
+// ExamEdit is the set of fields a teacher may change after an exam exists.
+//
+// Spelled out as its own struct rather than reusing Exam, because the
+// interesting part of "what can be edited" is what is missing from it:
+//
+//   - state, policy and languages each have their own endpoint, and routing
+//     two ways to change one thing through here is how they drift apart.
+//   - show_results is not here either. Exam.normalize() forces it false for an
+//     exam type, so letting an edit carry it would mean renaming an exam
+//     silently un-publishes results the teacher had already released.
+//   - start_at and end_at are not here because 开考 and 结束 own them. The
+//     teacher's handle on the clock is DurationMin, which is what the creation
+//     dialog offers too.
+type ExamEdit struct {
+	Name            string
+	Type            string
+	DurationMin     int
+	RosterRequired  bool
+	Passcode        string
+	AllowRejudge    bool
+	AutoSubmitOnEnd bool
+	PaperTemplateID *int64
+	PerStudentPaper bool
+	// Items replaces the class paper. Nil leaves the paper alone - which is
+	// not the same as empty, and is why this is a pointer: an edit that only
+	// renames an exam must not wipe its questions.
+	Items *[]PaperItemInput
+}
+
+// UpdateExam applies an edit, paper included, in one transaction.
+//
+// One transaction rather than "update the exam, then replace the paper"
+// because the two halves can fail independently: a teacher who changed the
+// name and the questions together and got only the name would have no way to
+// tell, and the exam would be a shape nobody asked for.
+//
+// Converting a practice into an exam hides its results. That is Exam's
+// standing invariant - an exam must never show results the teacher has not
+// released - and the alternative is a conversion that publishes a whole
+// gradebook as a side effect of changing a dropdown. Callers are expected to
+// say so out loud; the returned Exam shows what it ended up as.
+func (s *Store) UpdateExam(ctx context.Context, id int64, ed ExamEdit) (*Exam, error) {
+	if ed.Type != protocol.ExamTypeExam {
+		ed.Type = protocol.ExamTypePractice
+	}
+	var out *Exam
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		var prevType string
+		var prevShow int
+		err := tx.QueryRowContext(ctx,
+			`SELECT type, show_results FROM exams WHERE id=?`, id).Scan(&prevType, &prevShow)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+
+		show := prevShow
+		if ed.Type == protocol.ExamTypeExam && prevType != protocol.ExamTypeExam {
+			show = 0
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE exams SET name=?, type=?, duration_min=?, roster_required=?,
+			  passcode=?, allow_rejudge=?, auto_submit_on_end=?,
+			  paper_template_id=?, per_student_paper=?, show_results=?, updated_at=?
+			WHERE id=?`,
+			ed.Name, ed.Type, ed.DurationMin, b2i(ed.RosterRequired),
+			ed.Passcode, b2i(ed.AllowRejudge), b2i(ed.AutoSubmitOnEnd),
+			ed.PaperTemplateID, b2i(ed.PerStudentPaper), show, NowMS(), id); err != nil {
+			return err
+		}
+
+		if ed.Items != nil {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM papers WHERE exam_id=? AND scope='class'`, id); err != nil {
+				return err
+			}
+			if err := insertPaperTx(ctx, tx, id, nil, "class", "", *ed.Items); err != nil {
+				return err
+			}
+		}
+
+		row := tx.QueryRowContext(ctx, `SELECT `+examCols+` FROM exams WHERE id=?`, id)
+		out, err = scanExam(row)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FinalSubmissionCounts reports how many handed-in submissions this exam
+// already has for each problem.
+//
+// Used before a paper is replaced, to find out what the edit would cost. The
+// gradebook builds its columns from the paper but its cells from every
+// submission, and a cell whose problem is no longer on the paper is scored
+// against a paper value of zero - so dropping a question silently zeroes work
+// that is still sitting in the database. That is worth telling a teacher
+// before they do it, not after.
+func (s *Store) FinalSubmissionCounts(ctx context.Context, examID int64) (map[int64]int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT problem_id, COUNT(*) FROM submissions
+		WHERE exam_id=? AND kind='final' GROUP BY problem_id`, examID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var pid int64
+		var n int
+		if err := rows.Scan(&pid, &n); err != nil {
+			return nil, err
+		}
+		out[pid] = n
+	}
+	return out, rows.Err()
+}
+
+// CountSessions reports how many students have logged in to this exam, which
+// is the test for "has anyone drawn a paper yet".
+func (s *Store) CountSessions(ctx context.Context, examID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sessions WHERE exam_id=?`, examID).Scan(&n)
+	return n, err
+}
+
+// EnsurePaperForStudent returns the student's paper, drawing one from the// EnsurePaperForStudent returns the student's paper, drawing one from the
 // exam's template if they do not have it yet.
 //
 // Generating on first login (rather than up front from a roster) is what lets
