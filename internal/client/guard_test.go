@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,10 @@ type fakeEnforcer struct {
 	internetDown         bool     // a machine with no internet at all
 	firewallOff          []string // profiles reported as switched off
 	proxy                string   // a proxy the block does not cover
+	// serverGone makes the post-apply probe report the judge server as
+	// unreachable, which is the machine whose block cut its own lifeline.
+	serverGone bool
+	blocked    ipv4Ranges // what the last blockInternet was handed
 }
 
 func newFakeEnforcer() *fakeEnforcer {
@@ -88,10 +93,11 @@ func (f *fakeEnforcer) snapshotFirewall() (firewallSnapshot, error) {
 	return firewallSnapshot{Rules: []string{"v4", "v6"}}, nil
 }
 
-func (f *fakeEnforcer) blockInternet([]string) error {
+func (f *fakeEnforcer) blockInternet(ranges ipv4Ranges) error {
 	if err := f.record("blockInternet"); err != nil {
 		return err
 	}
+	f.blocked = ranges
 	f.rules["v4"], f.rules["v6"] = true, true
 	return nil
 }
@@ -145,7 +151,9 @@ func (f *fakeEnforcer) publicReachable() bool {
 }
 
 func (f *fakeEnforcer) firewallDisabledProfiles() []string { return f.firewallOff }
-func (f *fakeEnforcer) proxyInUse() string                 { return f.proxy }
+func (f *fakeEnforcer) serverReachable(string) bool        { return !f.serverGone }
+
+func (f *fakeEnforcer) proxyInUse() string { return f.proxy }
 
 // locked reports whether the machine is in any way still constrained.
 func (f *fakeEnforcer) locked() bool {
@@ -171,6 +179,12 @@ func newGuardHarness(t *testing.T) *guardHarness {
 		emit:     func(ev protocol.Event) { h.events = append(h.events, ev) },
 		logf:     func(f string, a ...any) { h.logs = append(h.logs, f) },
 		now:      func() time.Time { return time.Unix(1700000000, 0) },
+		// A fixed classroom, so that tests about ordering and recovery do not
+		// depend on the machine they run on.
+		scopeOf: func(string, []string) (netScope, error) {
+			_, n, _ := net.ParseCIDR("192.168.1.0/24")
+			return netScope{Subnet: n, ServerIP: net.ParseIP("192.168.1.10")}, nil
+		},
 	})
 	return h
 }
@@ -197,7 +211,8 @@ func bothBlocked() protocol.Policy {
 }
 
 func someInfo() applyInfo {
-	return applyInfo{ExamID: 7, ExamName: "期末上机", StudentNo: "2301"}
+	return applyInfo{ExamID: 7, ExamName: "期末上机", StudentNo: "2301",
+		ServerAddr: "192.168.1.10:31415"}
 }
 
 // The ordering guarantee the whole milestone rests on: by the time anything on
@@ -860,5 +875,186 @@ func TestProxyBypassesBlock(t *testing.T) {
 			t.Errorf("proxyBypassesBlock(%q) = %v, want %v（%s）",
 				tc.in, got, tc.want, tc.why)
 		}
+	}
+}
+
+// --------------------------------------------- narrowed internet block
+
+func classroomScope(t *testing.T, cidr, server string) func(string, []string) (netScope, error) {
+	t.Helper()
+	return func(_ string, allowed []string) (netScope, error) {
+		_, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatalf("ParseCIDR(%q): %v", cidr, err)
+		}
+		s := netScope{Subnet: n, ServerIP: net.ParseIP(server)}
+		for _, a := range allowed {
+			nets, err := parseAllowEntry(a)
+			if err != nil {
+				s.Skipped = append(s.Skipped, a)
+				continue
+			}
+			s.Allowed = append(s.Allowed, nets...)
+		}
+		return s, nil
+	}
+}
+
+// The block is handed the complement of the classroom, not the complement of
+// every private network: that is the whole point of the change.
+func TestBlockCoversOtherPrivateNetworks(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, shut := range []string{"192.168.43.1", "10.0.0.1", "172.16.0.1"} {
+		if !covers(h.enf.blocked, shut) {
+			t.Errorf("%s should be blocked, ranges = %v", shut, h.enf.blocked)
+		}
+	}
+	for _, open := range []string{"192.168.1.10", "192.168.1.200", "127.0.0.1"} {
+		if covers(h.enf.blocked, open) {
+			t.Errorf("%s must stay reachable, ranges = %v", open, h.enf.blocked)
+		}
+	}
+}
+
+func TestWhitelistedHostsAreNotBlocked(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	p := bothBlocked()
+	p.AllowedHosts = []string{"203.0.113.0/24", "198.51.100.7"}
+	if err := h.g.Apply(p, someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, open := range []string{"203.0.113.5", "198.51.100.7"} {
+		if covers(h.enf.blocked, open) {
+			t.Errorf("whitelisted %s was blocked: %v", open, h.enf.blocked)
+		}
+	}
+	if !covers(h.enf.blocked, "198.51.100.8") {
+		t.Errorf("only the whitelisted address should be open: %v", h.enf.blocked)
+	}
+}
+
+// A whitelist entry that cannot be used is reported and ignored. An exam must
+// not be stopped by a typo.
+func TestBadWhitelistEntryIsReportedNotFatal(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	p := bothBlocked()
+	p.AllowedHosts = []string{"203.0.113.0/24", "不是地址"}
+	if err := h.g.Apply(p, someInfo()); err != nil {
+		t.Fatalf("a bad whitelist line must not fail the apply: %v", err)
+	}
+	if !h.g.Status().Active {
+		t.Error("the lock should be held")
+	}
+	if !strings.Contains(h.g.Status().LeakReason, "不是地址") {
+		t.Errorf("the bad entry should be named: %q", h.g.Status().LeakReason)
+	}
+	if covers(h.enf.blocked, "203.0.113.5") {
+		t.Error("the good entry should still have been applied")
+	}
+}
+
+// The failure this feature could cause, and the safety net for it: a block
+// that cuts the machine off from the judge server is taken back off, because
+// such a machine cannot submit, cannot be unlocked by the teacher, and cannot
+// even report that anything is wrong.
+func TestBlockThatSeversTheServerIsUndone(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	h.enf.serverGone = true
+
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	st := h.g.Status()
+	if st.Internet {
+		t.Error("the internet block should have been reported as taken back off")
+	}
+	if !st.USB {
+		t.Error("the USB half must survive: it cannot strand anyone")
+	}
+	if h.enf.rules["v4"] || h.enf.rules["v6"] {
+		t.Errorf("the firewall rules should be gone: %v", h.enf.rules)
+	}
+	if !strings.Contains(st.LeakReason, "连不上判题服务端") {
+		t.Errorf("the reason should say what happened: %q", st.LeakReason)
+	}
+	if !h.sawEvent(protocol.EvGuardIneffective) {
+		t.Error("the teacher should be told")
+	}
+}
+
+// And it must not loop: re-applying the same policy every heartbeat has to be
+// a no-op rather than block, undo, block, undo for the whole exam.
+func TestUndoneBlockIsNotRetriedEveryHeartbeat(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	h.enf.serverGone = true
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	before := len(h.enf.calls)
+	for i := 0; i < 3; i++ {
+		if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+			t.Fatalf("re-apply %d: %v", i, err)
+		}
+	}
+	if len(h.enf.calls) != before {
+		t.Errorf("re-applying did privileged work again: %v", h.enf.calls[before:])
+	}
+}
+
+// Releasing after an undone block must still leave the machine clean.
+func TestReleaseAfterUndoneBlockRestoresEverything(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = classroomScope(t, "192.168.1.0/24", "192.168.1.10")
+	h.enf.serverGone = true
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := h.g.Release("考试结束"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if h.enf.usbStart != 3 {
+		t.Errorf("USBSTOR = %d, want 3", h.enf.usbStart)
+	}
+	if len(h.enf.rules) != 0 {
+		t.Errorf("rules left behind: %v", h.enf.rules)
+	}
+	if h.journalExists() {
+		t.Error("the journal should be gone")
+	}
+	if h.g.Status().Active {
+		t.Error("nothing should still be held")
+	}
+}
+
+// When the classroom cannot be determined the block falls back to the old,
+// wider ranges rather than applying nothing - and says so, because that
+// fallback is weaker than what the teacher asked for.
+func TestUnknownSubnetFallsBackAndWarns(t *testing.T) {
+	h := newGuardHarness(t)
+	h.g.d.scopeOf = func(string, []string) (netScope, error) {
+		return netScope{}, errors.New("没有找到持有地址的网卡")
+	}
+	if err := h.g.Apply(bothBlocked(), someInfo()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !h.g.Status().Internet {
+		t.Error("the block should still have gone in")
+	}
+	if !covers(h.enf.blocked, "114.114.114.114") {
+		t.Errorf("the public internet should still be blocked: %v", h.enf.blocked)
+	}
+	if covers(h.enf.blocked, "192.168.1.10") || covers(h.enf.blocked, "10.0.0.1") {
+		t.Errorf("the fallback must keep every private network open: %v", h.enf.blocked)
+	}
+	if !strings.Contains(h.g.Status().LeakReason, "无法判断本教室网段") {
+		t.Errorf("the fallback should be reported: %q", h.g.Status().LeakReason)
 	}
 }

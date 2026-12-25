@@ -137,7 +137,12 @@ type enforcer interface {
 	restoreUSB(usbSnapshot) error
 
 	snapshotFirewall() (firewallSnapshot, error)
-	blockInternet(allowHosts []string) error
+	// blockInternet blocks exactly the ranges it is given. What to block is
+	// decided in the portable half (see netscope.go), because it is
+	// arithmetic over the machine's own routing table and a mistake in it is
+	// the one that could stop a student submitting - that belongs where it
+	// can be tested without a firewall.
+	blockInternet(ranges ipv4Ranges) error
 	restoreFirewall(firewallSnapshot) error
 
 	// installRecovery registers something that will restore this machine even
@@ -168,6 +173,11 @@ type enforcer interface {
 	// reaches the internet through one on the local network, which the block
 	// deliberately permits. Empty when there is no such proxy.
 	proxyInUse() string
+	// serverReachable reports whether the judge server still answers. Asked
+	// after the block goes in, because narrowing the permitted range to the
+	// classroom is the one change here that could cut a machine off from the
+	// only thing that can unlock it.
+	serverReachable(addr string) bool
 }
 
 // guardDeps is what the guard needs from its surroundings.
@@ -177,6 +187,11 @@ type guardDeps struct {
 	emit     func(protocol.Event)
 	logf     func(string, ...any)
 	now      func() time.Time
+	// scopeOf works out what the internet block must leave reachable. A
+	// dependency rather than a direct call because the real one reads this
+	// machine's routing table, which a test about apply ordering has no
+	// business depending on; the arithmetic it feeds is tested on its own.
+	scopeOf func(serverAddr string, allowed []string) (netScope, error)
 }
 
 // Guard owns the lifecycle of an applied policy.
@@ -191,11 +206,20 @@ type Guard struct {
 	// proven to bite. Not journalled: it describes the machine, not something
 	// that has to be undone.
 	leak string
+	// netUndone says the internet block was applied and then taken back off
+	// because it cut this machine off from the judge server. The journal still
+	// lists the rules - they were added, and deleting an absent rule is a
+	// no-op - so that the every-heartbeat Apply sees the policy as satisfied
+	// and does not loop through block-and-undo all exam long.
+	netUndone bool
 }
 
 func newGuard(d guardDeps) *Guard {
 	if d.now == nil {
 		d.now = time.Now
+	}
+	if d.scopeOf == nil {
+		d.scopeOf = scopeFor
 	}
 	if d.logf == nil {
 		d.logf = func(string, ...any) {}
@@ -230,7 +254,7 @@ func (g *Guard) Status() GuardStatus {
 	if g.applied != nil {
 		st.Active = true
 		st.USB = g.applied.USB != nil
-		st.Internet = g.applied.Firewall != nil
+		st.Internet = g.applied.Firewall != nil && !g.netUndone
 		st.Leaking = g.leak != ""
 		st.LeakReason = g.leak
 	}
@@ -349,6 +373,11 @@ type applyInfo struct {
 	ExamID    int64
 	ExamName  string
 	StudentNo string
+	// ServerAddr is the judge server as this client reaches it ("host:port").
+	// Needed by the block, not by the journal: the classroom subnet is
+	// derived from whichever interface carries traffic to this address, and
+	// the address itself is carved out of the block.
+	ServerAddr string
 }
 
 // Apply puts the policy's enforcement into effect. It is safe to call on every
@@ -441,8 +470,26 @@ func (g *Guard) Apply(p protocol.Policy, info applyInfo) error {
 			return g.failed("禁用 U 盘存储失败", err)
 		}
 	}
+	var scope netScope
+	var scopeErr error
 	if wantNet {
-		if err := g.d.enf.blockInternet(p.AllowedHosts); err != nil {
+		ranges := fallbackRanges()
+		scope, scopeErr = g.d.scopeOf(info.ServerAddr, p.AllowedHosts)
+		if scopeErr == nil {
+			ranges = scope.blockedRanges()
+		} else {
+			g.d.logf("无法判断本教室网段（%v），改用「放通所有私有网段」的旧范围", scopeErr)
+		}
+		if len(ranges) == 0 {
+			// Only reachable if the whitelist swallowed the entire address
+			// space. Writing the rule anyway would add one that blocks
+			// nothing while reporting success, which is the exact failure
+			// this file exists to avoid.
+			return g.failed("计算封锁范围", errors.New("白名单把整个地址空间都放通了，没有可封的范围"))
+		}
+		g.d.logf("外网封锁范围：放通 %s（服务端 %s）+ 白名单 %d 项，共封 %d 段",
+			orUnknown(scope.LocalSubnet()), info.ServerAddr, len(scope.Allowed), len(ranges))
+		if err := g.d.enf.blockInternet(ranges); err != nil {
 			g.applied = j
 			_ = g.releaseLocked("应用失败，回滚")
 			return g.failed("禁用外网访问失败", err)
@@ -464,9 +511,16 @@ func (g *Guard) Apply(p protocol.Policy, info applyInfo) error {
 	// does not bite is still a block that has to be undone, and finding out
 	// it was useless must never be a reason to leave the machine changed.
 	if wantNet {
-		g.verifyNetBlock(reachableBefore)
+		g.verifyNetBlock(reachableBefore, info.ServerAddr, scope, scopeErr)
 	}
 	return nil
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "（网段未知）"
+	}
+	return s
 }
 
 // verifyNetBlock asks whether a block that reported success actually stops
@@ -485,9 +539,60 @@ func (g *Guard) Apply(p protocol.Policy, info applyInfo) error {
 // working, and tearing it down would help nobody. What it does is give the
 // condition a name, on the dashboard and in the event log, while the exam can
 // still be changed.
-func (g *Guard) verifyNetBlock(reachableBefore bool) {
+func (g *Guard) verifyNetBlock(reachableBefore bool, serverAddr string,
+	scope netScope, scopeErr error) {
 	g.leak = ""
+	g.netUndone = false
 	var found []string
+
+	// First, and the only check that acts rather than reports: has the block
+	// cut this machine off from the judge server?
+	//
+	// Narrowing the permitted range from "every private network" to "this
+	// classroom" is what makes this possible at all, and it is the one
+	// outcome that must never be left standing. A machine that cannot reach
+	// the server cannot be told to unlock, cannot submit, and cannot even
+	// report that anything is wrong - the alert below would sit in the local
+	// queue until someone noticed. So the internet half comes back off, which
+	// is also what restores the channel that carries this warning.
+	//
+	// The server's own address is carved out of the block by construction, so
+	// reaching here means something in that construction was wrong - which is
+	// exactly when a safety net earns its place.
+	if serverAddr != "" && g.applied != nil && g.applied.Firewall != nil &&
+		!g.d.enf.serverReachable(serverAddr) {
+		if err := g.d.enf.restoreFirewall(*g.applied.Firewall); err != nil {
+			g.d.logf("撤回外网封锁失败：%v", err)
+		} else {
+			g.netUndone = true
+		}
+		g.leak = fmt.Sprintf("封锁外网后连不上判题服务端 %s（放通网段 %s），"+
+			"已自动撤回外网封锁以免学生交不了卷；U 盘管控不受影响。"+
+			"请检查服务端是否与学生机同网段，或把服务端地址加进白名单",
+			serverAddr, orUnknown(scope.LocalSubnet()))
+		g.d.logf("警告：%s", g.leak)
+		g.d.emit(protocol.Event{
+			Type:       protocol.EvGuardIneffective,
+			Severity:   protocol.SevAlert,
+			ClientTime: g.d.now().UnixMilli(),
+			Payload: map[string]any{
+				"reason": g.leak, "undone": true, "server": serverAddr,
+			},
+		})
+		return
+	}
+
+	// A wider block than the teacher asked for is worth saying out loud: it
+	// means the hole this feature closed - a proxy on some other private
+	// network - is open again on this machine.
+	if scopeErr != nil {
+		found = append(found, fmt.Sprintf(
+			"无法判断本教室网段（%v），已改用旧范围「放通所有私有网段」，"+
+				"手机热点或其他私网上的代理仍可能绕过封锁", scopeErr))
+	}
+	for _, bad := range scope.Skipped {
+		found = append(found, fmt.Sprintf("白名单条目 %s 无法使用，已忽略", bad))
+	}
 
 	// A proxy is reached through an address the block permits by design, so
 	// probing public addresses can never reveal it. It has to be looked up.

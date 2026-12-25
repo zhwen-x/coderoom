@@ -190,13 +190,15 @@ func (s *Server) handleSetExamPolicy(w http.ResponseWriter, r *http.Request) {
 
 // sanitizePolicy bounds what a teacher can save.
 //
-// The enforcement flags are honoured from M4 on. AllowedHosts is still cleared
-// because nothing reads it: the client permits the whole local network by
-// construction, which already covers the judge server and the classroom
-// software, and a list that looks like it grants exceptions while granting
-// none is worse than no list.
+// AllowedHosts is kept as typed apart from trimming: the client is what turns
+// a line into addresses, and it is the only side that can - a name has to be
+// resolved on the machine that will be blocked, from inside the classroom,
+// before the block goes in. Validating the syntax here and rejecting the save
+// would also stop a teacher fixing a whitelist mid-exam, which is exactly when
+// they need to. Unusable lines are ignored by the client and reported back on
+// the dashboard instead.
 func sanitizePolicy(p protocol.Policy) protocol.Policy {
-	p.AllowedHosts = nil
+	p.AllowedHosts = cleanHosts(p.AllowedHosts)
 
 	p.SnapshotIntervalSec = clampInt(p.SnapshotIntervalSec, 10, 600, 30)
 	p.HeartbeatIntervalSec = clampInt(p.HeartbeatIntervalSec, 5, 120, 10)
@@ -216,6 +218,34 @@ func clampInt(v, lo, hi, fallback int) int {
 		return hi
 	}
 	return v
+}
+
+// cleanHosts trims and de-duplicates the internet whitelist, keeping the
+// teacher's own order. Unlike the process lists it is not sorted: these lines
+// are read as a list of exceptions someone decided on, and reshuffling them on
+// every save makes that list harder to check.
+func cleanHosts(in []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, raw := range in {
+		h := strings.TrimSpace(raw)
+		if h == "" || len(h) > 128 {
+			continue
+		}
+		key := strings.ToLower(h)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, h)
+		if len(out) >= 64 {
+			// A whitelist this long is not a whitelist. The firewall takes a
+			// long remoteip list without complaint, so the cap is about the
+			// teacher being able to read what they granted.
+			break
+		}
+	}
+	return out
 }
 
 // cleanNames trims, de-duplicates and sorts a process list. Sorting is for the

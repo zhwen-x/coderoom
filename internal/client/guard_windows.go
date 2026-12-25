@@ -39,26 +39,6 @@ const (
 	fwRuleV6 = "CodeRoom-BlockInternet-v6"
 )
 
-// publicIPv4Ranges is every IPv4 address that is not on a local network.
-//
-// Blocking the complement of the private ranges, rather than blocking
-// everything and allowing exceptions back, is forced by how Windows Firewall
-// resolves conflicts: a block rule beats an allow rule, so "block all, allow
-// the server" does not work. It is also what the requirement actually wants -
-// students must not reach the internet, while the judge server, the classroom
-// software and any file share on the LAN have to keep working.
-//
-// Excluded here: 0.0.0.0/8, 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16,
-// and everything from 224.0.0.0 up (multicast and reserved).
-var publicIPv4Ranges = strings.Join([]string{
-	"1.0.0.0-9.255.255.255",
-	"11.0.0.0-126.255.255.255",
-	"128.0.0.0-169.253.255.255",
-	"169.255.0.0-172.15.255.255",
-	"172.32.0.0-192.167.255.255",
-	"192.169.0.0-223.255.255.255",
-}, ",")
-
 // publicIPv6Range is global unicast. Unique-local (fc00::/7) and link-local
 // (fe80::/10) sit outside it and stay reachable, matching the IPv4 rule.
 //
@@ -155,20 +135,20 @@ func (w *winEnforcer) snapshotFirewall() (firewallSnapshot, error) {
 	return firewallSnapshot{Rules: []string{fwRuleV4, fwRuleV6}}, nil
 }
 
-func (w *winEnforcer) blockInternet(allowHosts []string) error {
-	// allowHosts is accepted and ignored: everything on the local network is
-	// already permitted by construction, which covers the judge server and the
-	// classroom software. Carving a public address back out of the blocked
-	// ranges is the kind of change that fails open without anyone noticing, so
-	// it waits until something actually needs it.
-	_ = allowHosts
+// blockInternet writes the two rules. What to block was decided above this
+// layer; this function adds exactly what it is handed, so that the decision
+// stays testable on a machine with no firewall.
+func (w *winEnforcer) blockInternet(ranges ipv4Ranges) error {
+	if len(ranges) == 0 {
+		return fmt.Errorf("没有可封的地址范围")
+	}
 
 	// Delete first: a leftover rule from a previous run would otherwise make
 	// `add` fail or produce a duplicate that restore only half removes.
 	_ = deleteFirewallRule(fwRuleV4)
 	_ = deleteFirewallRule(fwRuleV6)
 
-	if err := addBlockRule(fwRuleV4, publicIPv4Ranges); err != nil {
+	if err := addBlockRule(fwRuleV4, strings.Join(ranges, ",")); err != nil {
 		return err
 	}
 	if err := addBlockRule(fwRuleV6, publicIPv6Range); err != nil {
@@ -281,6 +261,26 @@ func (w *winEnforcer) publicReachable() bool {
 		}
 	}
 	return false
+}
+
+// serverProbeTimeout is generous next to publicProbeTimeout: this answer
+// decides whether to take the block back off, and a slow switch on a busy lab
+// network must not be read as "the server is gone".
+const serverProbeTimeout = 3 * time.Second
+
+// serverReachable reports whether the judge server answers on its own port.
+//
+// A direct TCP dial rather than the client's HTTP path: this runs while the
+// block is in force and has to measure the thing the firewall can break -
+// whether packets reach that address at all - without HTTP keep-alives or a
+// cached connection making it look fine.
+func (w *winEnforcer) serverReachable(addr string) bool {
+	c, err := net.DialTimeout("tcp4", addr, serverProbeTimeout)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 // Firewall profile switches, read from the registry rather than from netsh:

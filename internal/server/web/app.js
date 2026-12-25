@@ -503,9 +503,11 @@ const ENFORCE_FIELDS = [
   ['block_usb_storage', '禁用 U 盘存储',
     '考试期间停止加载 USB 存储驱动。已经插着的 U 盘不会被弹出（驱动已加载），拔掉后才无法再用。'],
   ['block_internet', '禁止访问外网',
-    '只封锁公网地址；局域网全部放通，判题服务端、极域、文件共享照常可用。' +
-    '也正因为放通局域网，如果机房是经局域网里的代理服务器上网的，这一项拦不住它——' +
-    '客户端会自己检查并在「管控」列报「外网未拦住」。'],
+    '只放通本教室所在的那个网段（按学生机自己的子网掩码算，不假设 /24）' +
+    '加上判题服务端地址与下面的白名单，其余一律封锁。' +
+    '手机热点、另一个私有网段上的代理因此也走不通。' +
+    '如果封锁后反而连不上判题服务端，学生端会自动把这条撤回并在「管控」列报警——' +
+    '学生交不了卷比学生能上网严重。'],
 ];
 
 const MONITOR_FIELDS = [
@@ -572,6 +574,11 @@ function openPolicyEditor(e) {
   black.value = (p.process_blacklist || []).join('\n');
   const white = el('textarea', { rows: '6' });
   white.value = (p.process_whitelist || []).join('\n');
+  // Addresses the internet block must leave open. Separate from the process
+  // lists above: those decide what gets reported, this decides what a student
+  // machine can still reach.
+  const allow = el('textarea', { rows: '4' });
+  allow.value = (p.allowed_hosts || []).join('\n');
   const snap = el('input', { type: 'number', value: p.snapshot_interval_sec || 30, min: '10', max: '600' });
   const beat = el('input', { type: 'number', value: p.heartbeat_interval_sec || 10, min: '5', max: '120' });
 
@@ -596,6 +603,14 @@ function openPolicyEditor(e) {
     el('div', { class: 'row' }, el('h3', {}, '强制管控'),
       el('span', { class: 'err' }, '会修改学生机的系统设置')),
     el('div', { class: 'grid2' }, enforceBoxes),
+    el('div', {},
+      el('label', {}, '外网白名单（每行一个，IP、网段或域名）', allow),
+      el('div', { class: 'muted small' },
+        '「禁止访问外网」勾上时才有用。本教室网段和判题服务端地址本来就是放通的，' +
+        '不用写在这里；需要写的是跨网段的打印机、文件服务器、教师机，' +
+        '或者考试允许查阅的站点。域名在开考那一刻解析一次——' +
+        'CDN 站点的地址会变，这类站点请直接写网段。' +
+        '写错的行会被忽略并在「管控」列写明，不会因此考不成试。'),),
     el('p', { class: 'warn small' },
       '需要学生端以管理员身份运行。没有管理员权限的机器不会被管控，' +
       '并会在监考看板上标红——不会假装成功。'),
@@ -612,9 +627,10 @@ function openPolicyEditor(e) {
       '最后还可在学生机上运行 coderoom-client.exe -restore 手动恢复。' +
       '所有失败路径都是「恢复」，不会把机器锁死。'),
     el('p', { class: 'muted small' },
-      '学生机加完防火墙规则后会自己验一次公网是否真的连不上了。如果规则加上了却' +
-      '仍然能上网（防火墙被安全软件关掉、或本机走局域网代理），「管控」列会标红' +
-      '「外网未拦住」并写明原因——开考前就能看到，而不是考完才发现。'),
+      '学生机加完防火墙规则后会自己验三件事：判题服务端还连不连得上（连不上就' +
+      '立刻把外网封锁撤回，U 盘管控照旧）、公网是不是真的断了、有没有本机够不着' +
+      '的代理。任何一条不对，「管控」列都会标红并写明原因——开考前就能看到，' +
+      '而不是考完才发现。'),
   ], [
     el('button', { onclick: closeModal }, '取消'),
     el('button', {
@@ -626,6 +642,7 @@ function openPolicyEditor(e) {
         });
         black.value = (d.process_blacklist || []).join('\n');
         white.value = (d.process_whitelist || []).join('\n');
+        allow.value = (d.allowed_hosts || []).join('\n');
         restoreBox.checked = !!d.reboot_restores_system;
       },
     }, '恢复默认'),
@@ -637,6 +654,7 @@ function openPolicyEditor(e) {
           heartbeat_interval_sec: Number(beat.value),
           process_blacklist: lines(black),
           process_whitelist: lines(white),
+          allowed_hosts: lines(allow),
           reboot_restores_system: restoreBox.checked,
         };
         [...boxes, ...enforceBoxes].forEach((b) => {

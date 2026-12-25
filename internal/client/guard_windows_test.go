@@ -3,9 +3,11 @@
 package client
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -43,7 +45,51 @@ func requireEnforceable(t *testing.T) *winEnforcer {
 	return enf
 }
 
-// guardRail restores the machine from values read before anything happened,
+// labServer stands in for the judge server: a listener on this machine's own
+// LAN address, which is what makes these tests faithful.
+//
+// The address matters twice over. It is what the classroom subnet is derived
+// from - the route to it picks the interface - and it is the one address the
+// block must never cover, because a machine that cannot reach the server
+// cannot be told to unlock. A test that passed an address nothing answers on
+// would exercise the roll-back path on every run and prove nothing about the
+// block.
+func labServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("监听失败: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	c, err := net.Dial("udp4", "114.114.114.114:53") // route lookup only
+	if err != nil {
+		t.Skipf("本机没有可用的 IPv4 出口，无法确定局域网地址: %v", err)
+	}
+	host := c.LocalAddr().(*net.UDPAddr).IP.String()
+	_ = c.Close()
+	return net.JoinHostPort(host, port)
+}
+
+// realInfo is someInfo with a judge server that actually answers.
+func realInfo(t *testing.T) applyInfo {
+	t.Helper()
+	info := someInfo()
+	info.ServerAddr = labServer(t)
+	return info
+}
+
+// guardRail restores the machine from values read before anything happened,// guardRail restores the machine from values read before anything happened,
 // whatever the test does or how it fails.
 func guardRail(t *testing.T, enf *winEnforcer) usbSnapshot {
 	t.Helper()
@@ -127,7 +173,7 @@ func TestRealApplyAndRelease(t *testing.T) {
 	reachableBefore := enf.publicReachable()
 	t.Logf("封锁前能否连通公网: %v", reachableBefore)
 
-	if err := g.Apply(bothBlocked(), someInfo()); err != nil {
+	if err := g.Apply(bothBlocked(), realInfo(t)); err != nil {
 		t.Fatalf("应用管控失败: %v", err)
 	}
 
@@ -203,7 +249,7 @@ func TestRealSelfCheckRecoversALockedMachine(t *testing.T) {
 	original := guardRail(t, enf)
 	g, path, _ := newRealGuard(t, enf)
 
-	if err := g.Apply(bothBlocked(), someInfo()); err != nil {
+	if err := g.Apply(bothBlocked(), realInfo(t)); err != nil {
 		t.Fatalf("应用管控失败: %v", err)
 	}
 	if usbStartNow(t) != usbStartDisabled {
@@ -234,7 +280,7 @@ func TestRealRestoreOnlyFromJournalAlone(t *testing.T) {
 	// Apply through a guard whose journal lives where RestoreOnly will look.
 	dataDir := t.TempDir()
 	g := newGuard(guardDeps{enf: enf, jrnlPath: guardJournalPath(dataDir), logf: t.Logf})
-	if err := g.Apply(bothBlocked(), someInfo()); err != nil {
+	if err := g.Apply(bothBlocked(), realInfo(t)); err != nil {
 		t.Fatalf("应用管控失败: %v", err)
 	}
 	if usbStartNow(t) != usbStartDisabled {
@@ -330,7 +376,7 @@ func TestRealBootTaskSkippedWhereTheRoomRestoresItself(t *testing.T) {
 
 	p := bothBlocked()
 	p.RebootRestoresSystem = true
-	if err := g.Apply(p, someInfo()); err != nil {
+	if err := g.Apply(p, realInfo(t)); err != nil {
 		t.Fatalf("应用管控失败: %v", err)
 	}
 
@@ -353,4 +399,108 @@ func TestRealBootTaskSkippedWhereTheRoomRestoresItself(t *testing.T) {
 	if taskExists(recoveryTickName) {
 		t.Error("每分钟恢复任务残留")
 	}
+}
+
+// The narrowed block, measured on the real firewall: the rule has to carry the
+// computed ranges, the public internet has to actually stop, and the classroom
+// - the server above all - has to stay reachable.
+//
+// "The rule exists" and "the rule says what we computed" are different claims,
+// and reading remoteip back is the only way to make the second one. A range
+// list that netsh silently reinterpreted would otherwise look like a success.
+func TestRealNarrowBlockKeepsTheClassroom(t *testing.T) {
+	enf := requireEnforceable(t)
+	guardRail(t, enf)
+	g, _, _ := newRealGuard(t, enf)
+	info := realInfo(t)
+
+	scope, err := scopeFor(info.ServerAddr, nil)
+	if err != nil {
+		t.Fatalf("无法确定本机网段: %v", err)
+	}
+	want := scope.blockedRanges()
+	t.Logf("本教室网段 %s，服务端 %s，封 %d 段",
+		scope.LocalSubnet(), info.ServerAddr, len(want))
+
+	reachableBefore := enf.publicReachable()
+	t.Logf("封锁前能否连通公网: %v", reachableBefore)
+
+	if err := g.Apply(bothBlocked(), info); err != nil {
+		t.Fatalf("应用管控失败: %v", err)
+	}
+
+	if got := ruleRemoteIP(t, fwRuleV4); got != strings.Join(want, ",") {
+		t.Errorf("规则里的 remoteip =\n  %s\n应为\n  %s", got, strings.Join(want, ","))
+	}
+	if !enf.serverReachable(info.ServerAddr) {
+		t.Errorf("封锁后连不上判题服务端 %s —— 学生将无法交卷", info.ServerAddr)
+	}
+	if st := g.Status(); !st.Internet {
+		t.Errorf("外网封锁被撤回了，原因: %s", st.LeakReason)
+	}
+	if reachableBefore && enf.publicReachable() {
+		t.Errorf("规则加上了，公网地址却仍然连得通。防火墙关闭的配置文件: %v；代理: %q",
+			enf.firewallDisabledProfiles(), enf.proxyInUse())
+	}
+
+	if err := g.Release("测试结束"); err != nil {
+		t.Fatalf("解除管控失败: %v", err)
+	}
+	if firewallRuleExists(fwRuleV4) || firewallRuleExists(fwRuleV6) {
+		t.Error("防火墙规则残留")
+	}
+	if reachableBefore && !enf.publicReachable() {
+		t.Error("解除后仍然连不上公网 —— 这台机器被留在了断网状态")
+	}
+}
+
+// A whitelisted address has to appear as a gap in the blocked ranges, on the
+// real rule and not only in the arithmetic.
+func TestRealWhitelistCarvesAGapInTheRule(t *testing.T) {
+	enf := requireEnforceable(t)
+	guardRail(t, enf)
+	g, _, _ := newRealGuard(t, enf)
+	info := realInfo(t)
+
+	p := bothBlocked()
+	p.AllowedHosts = []string{"203.0.113.0/24"}
+	if err := g.Apply(p, info); err != nil {
+		t.Fatalf("应用管控失败: %v", err)
+	}
+	t.Cleanup(func() { _ = g.Release("测试结束") })
+
+	got := ruleRemoteIP(t, fwRuleV4)
+	if !strings.Contains(got, "203.0.112.255") || !strings.Contains(got, "203.0.114.0") {
+		t.Errorf("白名单没有在规则里留出缺口: %s", got)
+	}
+	if strings.Contains(got, "203.0.113.") {
+		t.Errorf("白名单网段本身出现在封锁范围里: %s", got)
+	}
+}
+
+// ruleRemoteIP reads one rule's address list back from the firewall.
+//
+// netsh prints localised labels, which this file's own rules warn against
+// parsing - so the value is found by position rather than by the word in front
+// of it: the only line carrying commas and dashes in an address list is the
+// address list.
+func ruleRemoteIP(t *testing.T, name string) string {
+	t.Helper()
+	out, err := netshOutput("advfirewall", "firewall", "show", "rule",
+		"name="+name, "verbose")
+	if err != nil {
+		t.Fatalf("读取规则 %s 失败: %v (%s)", name, err, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		v := strings.TrimSpace(parts[1])
+		if strings.Count(v, "-") >= 1 && net.ParseIP(strings.SplitN(v, "-", 2)[0]) != nil {
+			return v
+		}
+	}
+	t.Fatalf("规则 %s 里没有找到地址范围:\n%s", name, out)
+	return ""
 }

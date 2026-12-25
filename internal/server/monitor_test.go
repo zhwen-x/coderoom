@@ -144,9 +144,10 @@ func TestAnAllOffPolicySurvivesTheRoundTrip(t *testing.T) {
 	}
 }
 
-// From M4 the enforcement flags are honoured and reach the client. AllowedHosts
-// is still cleared: nothing reads it, and a list that looks like it grants
-// exceptions while granting none is worse than no list at all.
+// The enforcement flags and the internet whitelist both have to reach the
+// client intact: the client is the only side that can turn a whitelist line
+// into an address, since a name has to be resolved from inside the classroom
+// before the block goes in.
 func TestEnforcementFlagsReachTheClient(t *testing.T) {
 	h := newHarness(t)
 	_, examID := h.seedExam()
@@ -156,15 +157,18 @@ func TestEnforcementFlagsReachTheClient(t *testing.T) {
 	status, raw := h.do(http.MethodPut, "/api/teacher/exams/"+itoa(examID)+"/policy",
 		map[string]any{
 			"block_usb_storage": true, "block_internet": true,
-			"allowed_hosts": []string{"203.0.113.9"},
+			"allowed_hosts": []string{"203.0.113.9", " 10.8.0.0/16 ", "", "203.0.113.9"},
 		}, true)
 	h.mustJSON(status, raw, &saved)
 
 	if !saved.BlockUSBStorage || !saved.BlockInternet {
 		t.Errorf("enforcement not saved: %+v", saved)
 	}
-	if len(saved.AllowedHosts) > 0 {
-		t.Errorf("allowed_hosts kept although nothing applies it: %v", saved.AllowedHosts)
+	// Trimmed and de-duplicated, but left in the teacher's own order: this is
+	// a list of exceptions someone decided on, and reshuffling it on save
+	// makes it harder to check.
+	if got := strings.Join(saved.AllowedHosts, "|"); got != "203.0.113.9|10.8.0.0/16" {
+		t.Errorf("allowed_hosts = %q", got)
 	}
 
 	var hb protocol.HeartbeatResponse
@@ -173,6 +177,9 @@ func TestEnforcementFlagsReachTheClient(t *testing.T) {
 	h.mustJSON(status, raw, &hb)
 	if hb.Policy == nil || !hb.Policy.BlockUSBStorage || !hb.Policy.BlockInternet {
 		t.Fatalf("client not handed the enforcement policy: %+v", hb.Policy)
+	}
+	if got := strings.Join(hb.Policy.AllowedHosts, "|"); got != "203.0.113.9|10.8.0.0/16" {
+		t.Errorf("client was handed allowed_hosts = %q", got)
 	}
 }
 

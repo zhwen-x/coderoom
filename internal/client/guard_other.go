@@ -35,7 +35,7 @@ func (nullEnforcer) restoreUSB(usbSnapshot) error      { return errUnsupported }
 func (nullEnforcer) snapshotFirewall() (firewallSnapshot, error) {
 	return firewallSnapshot{}, errUnsupported
 }
-func (nullEnforcer) blockInternet([]string) error            { return errUnsupported }
+func (nullEnforcer) blockInternet(ipv4Ranges) error          { return errUnsupported }
 func (nullEnforcer) restoreFirewall(firewallSnapshot) error  { return errUnsupported }
 func (nullEnforcer) installRecovery(string, int, bool) error { return errUnsupported }
 func (nullEnforcer) removeRecovery(string) error             { return errUnsupported }
@@ -47,6 +47,11 @@ func (nullEnforcer) removeRecovery(string) error             { return errUnsuppo
 func (nullEnforcer) publicReachable() bool              { return false }
 func (nullEnforcer) firewallDisabledProfiles() []string { return nil }
 func (nullEnforcer) proxyInUse() string                 { return "" }
+
+// Nothing was blocked, so the server cannot have been cut off. Answering true
+// keeps the roll-back path - which exists for a block that severed the link -
+// from firing on a build that never blocks anything.
+func (nullEnforcer) serverReachable(string) bool { return true }
 
 func guardJournalPath(dataDir string) string {
 	return filepath.Join(dataDir, "guard.json")

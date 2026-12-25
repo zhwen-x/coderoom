@@ -892,6 +892,12 @@ func (a *App) syncGuard() {
 	a.mu.RLock()
 	loggedIn, policy, state := a.loggedIn, a.policy, a.exam.State
 	info := applyInfo{ExamID: a.exam.ID, ExamName: a.exam.Name, StudentNo: a.local.State().StudentNo}
+	if a.up != nil {
+		// The address this client actually talks to, which decides both the
+		// classroom subnet the block leaves open and the one address that is
+		// carved out of it whatever happens.
+		info.ServerAddr = a.up.Addr()
+	}
 	var deadline *int64
 	if a.paper != nil {
 		deadline = a.paper.Deadline
