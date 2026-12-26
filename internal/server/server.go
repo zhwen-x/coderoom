@@ -219,6 +219,12 @@ func (s *Server) routes() {
 	mux.HandleFunc("DELETE /api/teacher/problems/{id}", s.admin(s.handleDeleteProblem))
 	mux.HandleFunc("GET /api/teacher/problems/{id}/testcases", s.admin(s.handleGetTestcases))
 	mux.HandleFunc("PUT /api/teacher/problems/{id}/testcases", s.admin(s.handlePutTestcases))
+	// Literal paths, so they win over {id} by Go's most-specific-pattern rule.
+	mux.HandleFunc("GET /api/teacher/problems/export.zip", s.admin(s.handleExportProblems))
+	mux.HandleFunc("POST /api/teacher/problems/import", s.admin(s.handleImportProblems))
+	mux.HandleFunc("GET /api/teacher/problems/{id}/export.zip", s.admin(s.handleExportProblem))
+	mux.HandleFunc("POST /api/teacher/problems/{id}/testcases/import",
+		s.admin(s.handleImportTestcases))
 
 	mux.HandleFunc("GET /api/teacher/templates", s.admin(s.handleListTemplates))
 	mux.HandleFunc("POST /api/teacher/templates", s.admin(s.handleSaveTemplate))

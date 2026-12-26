@@ -953,13 +953,24 @@ async function viewProblems() {
           try { await api(`/problems/${p.id}`, { method: 'DELETE' }); viewProblems(); toast('已删除'); }
           catch (e) { toast(e.message, true); }
         },
-      }, '删除')),
+      }, '删除'),
+      el('a', { href: `/api/teacher/problems/${p.id}/export.zip?t=${encodeURIComponent(S.token)}` },
+        el('button', {}, '导出'))),
   ));
 
   setMain(el('div', { class: 'panel' },
     el('div', { class: 'row' },
       el('h2', {}, '题库'),
       el('button', { class: 'primary', onclick: () => openProblemEditor(null) }, '新建题目'),
+      el('button', { onclick: () => openImportProblems() }, '导入题库'),
+      // Plain links, so the browser downloads with its own progress and cancel:
+      // a bank with test data in it is far too big to pull through fetch() and
+      // hand back as a blob.
+      el('a', { href: `/api/teacher/problems/export.zip?t=${encodeURIComponent(S.token)}` },
+        el('button', {}, '导出题库')),
+      el('a', { href: `/api/teacher/problems/export.zip?data=0&t=${encodeURIComponent(S.token)}` },
+        el('button', { title: '只导出题面与参数，不含测试数据，可以安全地发给学生或同事' },
+          '导出（不含数据）')),
       el('button', { onclick: viewProblems }, '刷新')),
     S.problems.length
       ? el('div', { class: 'scroll' }, el('table', {},
@@ -967,6 +978,81 @@ async function viewProblems() {
             ...['ID', '标题', '时限', '内存', '测试点', '操作'].map((h) => el('th', {}, h)))),
           el('tbody', {}, rows)))
       : el('div', { class: 'empty' }, '题库为空，点击「新建题目」。')));
+}
+
+// uploadZip posts a File as the raw request body.
+//
+// Not multipart and not base64: a raw body needs no parser on the server and
+// no 33% padding on the way there, and fetch() takes a File directly. The
+// Content-Type override is the only reason this cannot go through api().
+async function uploadZip(path, file) {
+  const res = await fetch('/api/teacher' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', 'X-Admin-Token': S.token },
+    body: file,
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { detail: text }; }
+  if (!res.ok) {
+    const err = new Error((body && (body.detail || body.error)) || `HTTP ${res.status}`);
+    err.code = (body && body.error) || '';
+    err.body = body || {};
+    throw err;
+  }
+  return body;
+}
+
+// warningList renders what an import could not use. Shown rather than counted:
+// 「3 条警告」 tells a teacher something is wrong and nothing about what.
+function warningList(warnings) {
+  if (!warnings || !warnings.length) return null;
+  return el('div', {},
+    el('p', { class: 'warn' }, `有 ${warnings.length} 条没能处理：`),
+    el('ul', { class: 'small' }, ...warnings.map((w) => el('li', {}, w))));
+}
+
+async function openImportProblems() {
+  const file = el('input', { type: 'file', accept: '.zip,application/zip' });
+  const result = el('div', {});
+
+  showModal('导入题库', [
+    el('p', { class: 'muted' },
+      '选择一个题库包（zip）。每道题是一个文件夹，里面放 problem.json、题面.md 和 data/。' +
+      '包里的 读我.txt 写了完整格式，手工拼的文件夹也能导入。'),
+    el('p', { class: 'muted small' },
+      '题目一律新建，不会覆盖或改动题库里已有的题目——试卷和组卷模板都按题目 ID 指向题目，' +
+      '沿用包里的 ID 会悄悄改写已有试卷指向的题目。所以同一个包导两次会出现两套。'),
+    el('label', {}, '题库包', file),
+    result,
+  ], [
+    el('button', { onclick: closeModal }, '关闭'),
+    el('button', {
+      class: 'primary',
+      onclick: async (ev) => {
+        if (!file.files.length) return toast('请先选择一个 zip 文件', true);
+        const btn = ev.target;
+        btn.disabled = true;
+        btn.textContent = '导入中…';
+        try {
+          const r = await uploadZip('/problems/import', file.files[0]);
+          result.replaceChildren(el('div', {},
+            el('p', { class: 'ok' }, `已导入 ${r.count} 道题目。`),
+            r.count ? el('ul', { class: 'small' }, ...r.imported.map((p) =>
+              el('li', {}, `#${p.id} ${p.title}（${p.cases} 个测试点）`))) : null,
+            warningList(r.warnings),
+          ));
+          S.problems = await api('/problems');
+          toast(`已导入 ${r.count} 道题目`);
+        } catch (e) {
+          result.replaceChildren(el('p', { class: 'err' }, e.message));
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '开始导入';
+        }
+      },
+    }, '开始导入'),
+  ]);
 }
 
 async function openProblemEditor(id) {
@@ -1081,9 +1167,41 @@ async function openTestcaseEditor(id, title) {
   cases.forEach((c) => addCase(c.input, c.output, c.score, c.is_sample));
   if (!cases.length) addCase();
 
+  // Importing replaces every case, so it is deliberately not wired to the
+  // 保存 button below: a teacher who picked the wrong zip gets the problem's
+  // data replaced and the editor reloaded, not a silent merge with whatever
+  // was typed in the boxes.
+  const zipFile = el('input', { type: 'file', accept: '.zip,application/zip' });
+  const importRow = el('div', {},
+    el('div', { class: 'row' },
+      el('span', { class: 'muted' }, '从压缩包导入'), zipFile,
+      el('button', {
+        onclick: async (ev) => {
+          if (!zipFile.files.length) return toast('请先选择一个 zip 文件', true);
+          if (!confirm('从压缩包导入会替换这道题现有的全部测试数据，确定吗？')) return;
+          const btn = ev.target;
+          btn.disabled = true;
+          try {
+            const r = await uploadZip(`/problems/${id}/testcases/import`, zipFile.files[0]);
+            toast(`已导入 ${r.count} 个测试点`);
+            closeModal();
+            viewProblems();
+            if (r.warnings && r.warnings.length) {
+              alert('有没能处理的文件：\n\n' + r.warnings.join('\n'));
+            }
+          } catch (e) { toast(e.message, true); btn.disabled = false; }
+        },
+      }, '导入并替换')),
+    el('div', { class: 'muted small' },
+      '文件名像 1.in / 1.out 的成对文件会配成测试点（.out 也可以写成 .ans），' +
+      '放在子文件夹里也认得。编号按自然顺序排，所以 10 排在 2 后面而不是中间。' +
+      '每个测试点默认 10 分，导入后可以在这里改。'));
+
   showModal(`测试数据: ${title}`, [
     el('p', { class: 'muted' },
       '比对规则：忽略每行行尾空白与文件末尾空行，CRLF 等同 LF；其余严格匹配。'),
+    importRow,
+    el('hr'),
     el('div', { class: 'row' }, el('button', { onclick: () => addCase() }, '添加测试点')),
     list,
   ], [
