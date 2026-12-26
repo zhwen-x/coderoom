@@ -222,6 +222,7 @@ func (s *Server) routes() {
 	// Literal paths, so they win over {id} by Go's most-specific-pattern rule.
 	mux.HandleFunc("GET /api/teacher/problems/export.zip", s.admin(s.handleExportProblems))
 	mux.HandleFunc("POST /api/teacher/problems/import", s.admin(s.handleImportProblems))
+	mux.HandleFunc("POST /api/teacher/problems/parse-doc", s.admin(s.handleParseProblemDoc))
 	mux.HandleFunc("GET /api/teacher/problems/{id}/export.zip", s.admin(s.handleExportProblem))
 	mux.HandleFunc("POST /api/teacher/problems/{id}/testcases/import",
 		s.admin(s.handleImportTestcases))

@@ -962,6 +962,7 @@ async function viewProblems() {
     el('div', { class: 'row' },
       el('h2', {}, '题库'),
       el('button', { class: 'primary', onclick: () => openProblemEditor(null) }, '新建题目'),
+      el('button', { onclick: () => openImportProblemDoc() }, '从文件导入题目'),
       el('button', { onclick: () => openImportProblems() }, '导入题库'),
       // Plain links, so the browser downloads with its own progress and cancel:
       // a bank with test data in it is far too big to pull through fetch() and
@@ -1012,6 +1013,73 @@ function warningList(warnings) {
     el('ul', { class: 'small' }, ...warnings.map((w) => el('li', {}, w))));
 }
 
+// importProblemDoc reads one .md/.txt statement and opens the editor on it.
+//
+// The decoding happens here rather than on the server because a .txt written
+// on a Chinese Windows is usually GB18030, and the browser already ships those
+// tables while the server would need a new dependency for them. Strict UTF-8
+// first: it throws on anything that is not UTF-8, which is the detection.
+async function importProblemDoc(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let text;
+  let encoding = 'utf-8';
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    encoding = 'gb18030';
+    try {
+      text = new TextDecoder('gb18030').decode(buf);
+    } catch {
+      throw new Error('这个文件既不是 UTF-8 也不是 GB18030，请用记事本另存为 UTF-8 再导入');
+    }
+  }
+  const r = await api('/problems/parse-doc', {
+    method: 'POST',
+    body: JSON.stringify({ filename: file.name, text, encoding }),
+  });
+  closeModal();
+  await openProblemEditor(null, {
+    problem: r.problem,
+    recognised: r.recognised,
+    notes: r.notes,
+    filename: file.name,
+  });
+}
+
+function openImportProblemDoc() {
+  const file = el('input', { type: 'file', accept: '.md,.markdown,.txt,.text,text/plain,text/markdown' });
+  showModal('从文件导入题目', [
+    el('p', { class: 'muted' },
+      '选择一个 Markdown 或 txt 的题面文件。会按「题目描述 / 输入格式 / 输出格式 /' +
+      '样例输入 / 样例输出」这类小标题拆开，填进题目编辑器让你过目，确认后再保存——' +
+      '小标题的写法各家不一样，所以这一步是「解析给你看」，不是直接入库。'),
+    el('p', { class: 'muted small' },
+      '认得 Markdown 的 # 小标题，也认得 txt 里的【输入格式】和「输入格式：」。' +
+      '样例输入1 / 样例输出1 这样带编号的会按顺序配对。' +
+      '时间限制、内存限制写在文件里的话也会读出来。' +
+      '文件是 GB18030（Windows 记事本的「ANSI」）也能读。'),
+    el('label', {}, '题面文件', file),
+  ], [
+    el('button', { onclick: closeModal }, '取消'),
+    el('button', {
+      class: 'primary',
+      onclick: async (ev) => {
+        if (!file.files.length) return toast('请先选择一个文件', true);
+        const btn = ev.target;
+        btn.disabled = true;
+        btn.textContent = '解析中…';
+        try {
+          await importProblemDoc(file.files[0]);
+        } catch (e) {
+          toast(e.message, true);
+          btn.disabled = false;
+          btn.textContent = '解析';
+        }
+      },
+    }, '解析'),
+  ]);
+}
+
 async function openImportProblems() {
   const file = el('input', { type: 'file', accept: '.zip,application/zip' });
   const result = el('div', {});
@@ -1055,12 +1123,15 @@ async function openImportProblems() {
   ]);
 }
 
-async function openProblemEditor(id) {
-  const p = id ? await api(`/problems/${id}`) : {
+// openProblemEditor edits problem `id`, or creates a new one. `draft` pre-fills
+// a new problem - that is how a file import arrives: parsed into the editor for
+// the teacher to look over, not written into the bank behind their back.
+async function openProblemEditor(id, draft) {
+  const p = id ? await api(`/problems/${id}`) : Object.assign({
     title: '', description_md: '', input_desc: '', output_desc: '', samples: [],
     time_limit_ms: 1000, memory_limit_mb: 256, difficulty: 2, tags: [],
     score_mode: 'sum',
-  };
+  }, draft && draft.problem);
 
   const f = {
     title: el('input', { value: p.title }),
@@ -1099,7 +1170,22 @@ async function openProblemEditor(id) {
   };
   (p.samples || []).forEach((s) => addSample(s.input, s.output, s.note));
 
-  showModal(id ? `编辑题目 #${id}` : '新建题目', [
+  // What the parse managed to recognise, and what it could not. Shown at the
+  // top of the editor rather than as a toast that disappears: it is a list of
+  // which boxes to check before saving.
+  const draftNote = draft ? el('div', {},
+    el('p', { class: 'ok' },
+      `已从「${draft.filename}」解析出这道题，确认无误后点下面的「保存」入库。` +
+      (draft.recognised && draft.recognised.length
+        ? `认出了：${draft.recognised.join('、')}。` : '')),
+    el('p', { class: 'muted small' },
+      '文件里没有对应字段的内容（提示、数据范围、不认识的小标题）都原样留在了' +
+      '「题目描述」里，一个字也没丢。测试数据不在题面文件里，保存后用「测试数据」补上。'),
+    ...(draft.notes || []).map((n) => el('p', { class: 'warn small' }, n)),
+  ) : null;
+
+  showModal(id ? `编辑题目 #${id}` : (draft ? '从文件导入题目' : '新建题目'), [
+    draftNote,
     el('label', {}, '标题', f.title),
     el('label', {}, '题目描述 (Markdown)', f.desc),
     el('div', { class: 'grid2' },

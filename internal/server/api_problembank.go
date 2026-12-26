@@ -838,3 +838,52 @@ func spanDigits(s string) (int, int) {
 	v, _ := strconv.Atoi(s[:i])
 	return v, i
 }
+
+// ------------------------------------------------- single document import
+
+// maxDocBytes caps one statement document. A problem statement is prose; a
+// megabyte of it is already a hundred times anything real.
+const maxDocBytes = 4 << 20
+
+// handleParseProblemDoc turns one Markdown or text file into a problem draft
+// and returns it without saving anything.
+//
+// Returning a draft rather than creating a problem is the whole shape of this
+// feature. The headings in a statement are conventional but not standard, so
+// any parse is a guess - and a guess the teacher sees in the editor before
+// pressing 保存 costs a glance, while a guess written straight into the bank
+// costs a wrong problem nobody notices until an exam.
+//
+// The text arrives already decoded: the browser does it, because a .txt
+// written on a Chinese Windows is usually GB18030 and the browser ships the
+// tables for that while this server would need a new dependency to.
+func (s *Server) handleParseProblemDoc(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Filename string `json:"filename"`
+		Text     string `json:"text"`
+		Encoding string `json:"encoding"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求格式错误")
+		return
+	}
+	if len(body.Text) > maxDocBytes {
+		writeError(w, http.StatusBadRequest, "too_large",
+			fmt.Sprintf("文件超过 %d MB，题面不该有这么大", maxDocBytes>>20))
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" {
+		writeError(w, http.StatusBadRequest, "empty_doc", "文件是空的")
+		return
+	}
+
+	out := parseProblemDoc(body.Text, body.Filename)
+	if body.Encoding != "" && body.Encoding != "utf-8" {
+		out.Notes = append(out.Notes, fmt.Sprintf(
+			"这个文件不是 UTF-8，已按 %s 读取。如果中文有乱码，"+
+				"请用记事本另存为 UTF-8 再导入", body.Encoding))
+	}
+	// Nothing is written, so there is nothing to audit yet - the audit entry
+	// comes from the 保存 that follows, like any hand-made problem.
+	writeJSON(w, http.StatusOK, out)
+}
