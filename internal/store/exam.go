@@ -40,7 +40,12 @@ type Exam struct {
 	// fact about the session, and the same A+B 题 gets used in the C++ exam and
 	// in the Python one. Empty means all of them, which is what an exam created
 	// before this setting existed reads as.
-	Languages     []string        `json:"languages"`
+	Languages []string `json:"languages"`
+	// ScoreCap is the highest final mark this exam can produce, or 0 for no
+	// cap. It bounds the total only - never a single question's mark, which
+	// has to keep meaning "how this answer did" for the gradebook to be
+	// readable at all.
+	ScoreCap      int             `json:"score_cap"`
 	Policy        protocol.Policy `json:"policy"`
 	PolicyVersion int             `json:"policy_version"`
 	State         string          `json:"state"`
@@ -176,12 +181,13 @@ func (s *Store) CreateExam(ctx context.Context, e *Exam, items []PaperItemInput)
 			INSERT INTO exams(name, type, paper_template_id, per_student_paper,
 			  start_at, end_at, duration_min, roster_required, passcode,
 			  show_results, allow_rejudge, auto_submit_on_end, languages,
-			  policy_json, policy_version, state, created_at, updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			  score_cap, policy_json, policy_version, state, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			e.Name, e.Type, e.PaperTemplateID, b2i(e.PerStudentPaper),
 			e.StartAt, e.EndAt, e.DurationMin, b2i(e.RosterRequired), e.Passcode,
 			b2i(e.ShowResults), b2i(e.AllowRejudge), b2i(e.AutoSubmitOnEnd),
 			strings.Join(normalizeLanguages(e.Languages), ","),
+			maxInt(e.ScoreCap, 0),
 			string(policy), e.PolicyVersion, e.State, now, now)
 		if err != nil {
 			return err
@@ -230,6 +236,7 @@ type ExamEdit struct {
 	Passcode        string
 	AllowRejudge    bool
 	AutoSubmitOnEnd bool
+	ScoreCap        int
 	PaperTemplateID *int64
 	PerStudentPaper bool
 	// Items replaces the class paper. Nil leaves the paper alone - which is
@@ -273,11 +280,12 @@ func (s *Store) UpdateExam(ctx context.Context, id int64, ed ExamEdit) (*Exam, e
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE exams SET name=?, type=?, duration_min=?, roster_required=?,
-			  passcode=?, allow_rejudge=?, auto_submit_on_end=?,
+			  passcode=?, allow_rejudge=?, auto_submit_on_end=?, score_cap=?,
 			  paper_template_id=?, per_student_paper=?, show_results=?, updated_at=?
 			WHERE id=?`,
 			ed.Name, ed.Type, ed.DurationMin, b2i(ed.RosterRequired),
 			ed.Passcode, b2i(ed.AllowRejudge), b2i(ed.AutoSubmitOnEnd),
+			maxInt(ed.ScoreCap, 0),
 			ed.PaperTemplateID, b2i(ed.PerStudentPaper), show, NowMS(), id); err != nil {
 			return err
 		}
@@ -300,6 +308,13 @@ func (s *Store) UpdateExam(ctx context.Context, id int64, ed ExamEdit) (*Exam, e
 		return nil, err
 	}
 	return out, nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // FinalSubmissionCounts reports how many handed-in submissions this exam
@@ -420,7 +435,7 @@ func insertPaperTx(ctx context.Context, tx *sql.Tx, examID int64, templateID *in
 
 const examCols = `id, name, type, paper_template_id, per_student_paper, start_at, end_at,
 	duration_min, roster_required, passcode, show_results, allow_rejudge,
-	auto_submit_on_end, languages, policy_json, policy_version, state,
+	auto_submit_on_end, languages, score_cap, policy_json, policy_version, state,
 	created_at, updated_at`
 
 func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
@@ -429,8 +444,8 @@ func scanExam(sc interface{ Scan(...any) error }) (*Exam, error) {
 	var policyJSON, langs string
 	err := sc.Scan(&e.ID, &e.Name, &e.Type, &e.PaperTemplateID, &perStudent,
 		&e.StartAt, &e.EndAt, &e.DurationMin, &roster, &e.Passcode, &show,
-		&rejudge, &autoSubmit, &langs, &policyJSON, &e.PolicyVersion, &e.State,
-		&e.CreatedAt, &e.UpdatedAt)
+		&rejudge, &autoSubmit, &langs, &e.ScoreCap, &policyJSON, &e.PolicyVersion,
+		&e.State, &e.CreatedAt, &e.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}

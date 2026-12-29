@@ -138,6 +138,12 @@ var addedColumns = []addedColumn{
 	// table keeps its now-unused languages column: dropping it buys nothing
 	// and an old database would have to be rewritten for it.
 	{"exams", "languages", "TEXT NOT NULL DEFAULT ''"},
+
+	// A ceiling on the final mark, so a paper can carry more than the exam is
+	// worth: 120 分的题目、100 分封顶 lets a student make up a lost question
+	// elsewhere. 0 means no ceiling, which is what every existing exam reads
+	// as - the feature cannot change a mark that has already been published.
+	{"exams", "score_cap", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 func (s *Store) addColumns() error {

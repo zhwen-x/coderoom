@@ -433,6 +433,21 @@ function examControlPanel() {
         el('td', { class: 'num' }, it.score),
         el('td', { class: 'num' }, it.case_count || el('span', { class: 'warn' }, '0 ⚠')),
       ))))));
+    // The two numbers a teacher needs to see together before the exam: what
+    // the paper carries and what a mark can reach. Said here rather than only
+    // on the 成绩 page, because this is where there is still time to change it.
+    const paperTotal = d.items.reduce((a, it) => a + it.score, 0);
+    if (e.score_cap > 0) {
+      box.append(el('p', { class: paperTotal > e.score_cap ? 'muted' : 'warn' },
+        `卷面共 ${paperTotal} 分，成绩按 ${e.score_cap} 分封顶。` +
+        (paperTotal > e.score_cap
+          ? '超出的部分是学生答错一道时补回来的余量。'
+          : '卷面分没有超过上限，这个上限不会起作用。')));
+    } else if (paperTotal > 100) {
+      box.append(el('p', { class: 'muted' },
+        `卷面共 ${paperTotal} 分，没有设成绩上限，最终成绩就按这个总分算。` +
+        '要「出超量的题、按 100 分封顶」的话，在「修改信息/题目」里设成绩上限。'));
+    }
   }).catch(() => {});
   return box;
 }
@@ -721,6 +736,7 @@ async function openExamEditor(edit) {
     el('option', { value: 'exam' }, '考试（成绩需教师公布）'));
   if (cur) type.value = cur.type;
   const duration = el('input', { type: 'number', value: cur ? String(cur.duration_min || 0) : '0', min: '0' });
+  const cap = el('input', { type: 'number', value: cur ? String(cur.score_cap || 0) : '0', min: '0' });
   const passcode = el('input', { value: cur ? (cur.passcode || '') : '' });
   const roster = el('input', { type: 'checkbox' });
   roster.checked = !!(cur && cur.roster_required);
@@ -819,7 +835,12 @@ async function openExamEditor(edit) {
       el('label', {}, '类型', type),
       el('label', {}, '时长(分钟, 0 表示不限)', duration),
       el('label', {}, '考试口令(留空则不需要)', passcode),
+      el('label', {}, '成绩上限(0 表示不封顶)', cap),
     ),
+    el('p', { class: 'muted small' },
+      '成绩上限让卷面分可以超过满分：出 120 分的题、按 100 分封顶，' +
+      '学生答错一道可以从别处补回来。它只封总分，不改单题得分；' +
+      '封过顶的学生在成绩页和导出的 CSV 里都会标出封顶前的分数。'),
     el('div', { class: 'row' },
       el('label', { class: 'row' }, roster, '要求学号姓名与名单匹配'),
       el('label', { class: 'row' }, rejudge, '允许重复提交'),
@@ -864,6 +885,7 @@ async function openExamEditor(edit) {
           roster_required: roster.checked,
           allow_rejudge: rejudge.checked,
           auto_submit_on_end: autoSubmit.checked,
+          score_cap: Number(cap.value) || 0,
           languages: chosenLangs(),
           paper_template_id: useTemplate ? Number(tplSel.value) : null,
           per_student_paper: useTemplate && perStudent.checked,
@@ -1872,7 +1894,9 @@ async function viewScores() {
     el('th', {}, '班级'), el('th', {}, '学号'), el('th', {}, '姓名'),
     ...d.problems.map((p) => el('th', { class: 'num', title: p.title },
       `第${p.idx}题 (${p.score})`)),
-    el('th', { class: 'num' }, `总分 (${d.total_score})`));
+    el('th', { class: 'num', title: d.score_cap
+      ? `卷面共 ${d.total_score} 分，成绩按 ${d.score_cap} 分封顶` : '' },
+      d.score_cap ? `总分 (上限 ${d.score_cap})` : `总分 (${d.total_score})`));
 
   const body = d.rows.map((row) => el('tr', {},
     el('td', {}, row.class || '-'), el('td', {}, row.student_no), el('td', {}, row.name),
@@ -1891,7 +1915,10 @@ async function viewScores() {
         }, c.scaled),
         from ? el('span', { class: 'tag', title: from.hint }, from.short) : null);
     }),
-    el('td', { class: 'num' }, el('strong', {}, row.total))));
+    el('td', { class: 'num' }, el('strong', {}, row.total),
+      row.capped
+        ? el('span', { class: 'tag', title: `封顶前 ${row.raw_total} 分` }, '封顶')
+        : null)));
 
   setMain(el('div', { class: 'panel' },
     el('div', { class: 'row' },

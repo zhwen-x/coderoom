@@ -296,7 +296,10 @@ func (s *Server) handleExportCode(w http.ResponseWriter, r *http.Request) {
 		for _, p := range scores.Problems {
 			header = append(header, fmt.Sprintf("第%d题 %s (%d分)", p.Idx, p.Title, p.Score))
 		}
-		header = append(header, fmt.Sprintf("总分 (%d分)", scores.TotalScore))
+		header = append(header, totalHeader(scores))
+		if scores.ScoreCap > 0 {
+			header = append(header, fmt.Sprintf("封顶前总分 (卷面 %d分)", scores.TotalScore))
+		}
 		_ = cw.Write(header)
 		for _, row := range scores.Rows {
 			rec := []string{row.Class, row.StudentNo, row.Name}
@@ -308,6 +311,9 @@ func (s *Server) handleExportCode(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			rec = append(rec, strconv.Itoa(row.Total))
+			if scores.ScoreCap > 0 {
+				rec = append(rec, strconv.Itoa(row.RawTotal))
+			}
 			_ = cw.Write(rec)
 		}
 		cw.Flush()

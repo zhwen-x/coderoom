@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS exams (
   -- problem: the same A+B is used in the C++ exam and in the Python one.
   -- Empty means all of them.
   languages         TEXT NOT NULL DEFAULT '',
+  -- Ceiling on the final mark, so a paper can carry more than the exam is
+  -- worth: 120 分的题目、100 分封顶 lets a student make up a lost question
+  -- elsewhere. 0 means no ceiling. It bounds the total only, never a single
+  -- question's mark.
+  score_cap         INTEGER NOT NULL DEFAULT 0,
   policy_json       TEXT NOT NULL DEFAULT '{}',
   policy_version    INTEGER NOT NULL DEFAULT 1,
   state             TEXT NOT NULL DEFAULT 'draft',

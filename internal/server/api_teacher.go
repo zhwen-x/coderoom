@@ -391,6 +391,7 @@ func (s *Server) handleUpdateExam(w http.ResponseWriter, r *http.Request) {
 		Passcode:        strings.TrimSpace(payload.Passcode),
 		AllowRejudge:    payload.AllowRejudge,
 		AutoSubmitOnEnd: payload.AutoSubmitOnEnd,
+		ScoreCap:        payload.ScoreCap,
 		PaperTemplateID: payload.PaperTemplateID,
 		PerStudentPaper: payload.PerStudentPaper,
 		Items:           payload.Items,
@@ -720,17 +721,31 @@ type scoreCell struct {
 }
 
 type scoreRow struct {
-	StudentNo string               `json:"student_no"`
-	Name      string               `json:"name"`
-	Class     string               `json:"class"`
-	Total     int                  `json:"total"`
-	Cells     map[string]scoreCell `json:"cells"`
+	StudentNo string `json:"student_no"`
+	Name      string `json:"name"`
+	Class     string `json:"class"`
+	// Total is the mark that counts: the sum of the cells, then capped.
+	// Everything downstream prints this, so the cap cannot be forgotten by a
+	// consumer that only knows about one field.
+	Total int `json:"total"`
+	// RawTotal is that sum before the cap. Carried because 「分数的来路永远写在
+	// 分数旁边」: a 100 that is really a 112 has to say so, or a teacher
+	// comparing two students who both show 100 has no way to tell them apart.
+	// Equal to Total when nothing was capped.
+	RawTotal int                  `json:"raw_total"`
+	Capped   bool                 `json:"capped"`
+	Cells    map[string]scoreCell `json:"cells"`
 }
 
 type scoresResponse struct {
-	ExamID     int64            `json:"exam_id"`
-	ExamName   string           `json:"exam_name"`
+	ExamID   int64  `json:"exam_id"`
+	ExamName string `json:"exam_name"`
+	// TotalScore is what the paper is worth - the sum of its questions - which
+	// stays what it is whether or not a cap is set. ScoreCap is the ceiling on
+	// the mark, 0 for none; the two differ on purpose when a paper carries
+	// more than the exam is worth.
 	TotalScore int              `json:"total_score"`
+	ScoreCap   int              `json:"score_cap"`
 	Problems   []examDetailItem `json:"problems"`
 	Rows       []scoreRow       `json:"rows"`
 }
@@ -750,6 +765,7 @@ func (s *Server) buildScores(r *http.Request, examID int64) (*scoresResponse, er
 	resp := &scoresResponse{
 		ExamID:   exam.ID,
 		ExamName: exam.Name,
+		ScoreCap: exam.ScoreCap,
 		Problems: []examDetailItem{},
 		Rows:     []scoreRow{},
 	}
@@ -816,7 +832,14 @@ func (s *Server) buildScores(r *http.Request, examID int64) (*scoresResponse, er
 		row.Total += scaled
 	}
 
+	// The cap, applied in exactly one place so that the gradebook, the CSV and
+	// the archive's summary cannot disagree about what a student scored.
 	for _, row := range byStudent {
+		row.RawTotal = row.Total
+		if resp.ScoreCap > 0 && row.Total > resp.ScoreCap {
+			row.Total = resp.ScoreCap
+			row.Capped = true
+		}
 		resp.Rows = append(resp.Rows, *row)
 	}
 	sort.Slice(resp.Rows, func(i, j int) bool {
@@ -826,6 +849,15 @@ func (s *Server) buildScores(r *http.Request, examID int64) (*scoresResponse, er
 		return resp.Rows[i].StudentNo < resp.Rows[j].StudentNo
 	})
 	return resp, nil
+}
+
+// totalHeader names the total column, saying both numbers when they differ:
+// what the paper carries and what the mark can reach.
+func totalHeader(resp *scoresResponse) string {
+	if resp.ScoreCap > 0 {
+		return fmt.Sprintf("总分 (上限 %d分)", resp.ScoreCap)
+	}
+	return fmt.Sprintf("总分 (%d分)", resp.TotalScore)
 }
 
 func (s *Server) handleExamScores(w http.ResponseWriter, r *http.Request) {
@@ -868,7 +900,13 @@ func (s *Server) handleExamScoresCSV(w http.ResponseWriter, r *http.Request) {
 	for _, p := range resp.Problems {
 		header = append(header, fmt.Sprintf("第%d题 %s (%d分)", p.Idx, p.Title, p.Score))
 	}
-	header = append(header, fmt.Sprintf("总分 (%d分)", resp.TotalScore))
+	header = append(header, totalHeader(resp))
+	if resp.ScoreCap > 0 {
+		// Its own column rather than a note in the cell: a teacher sorts and
+		// filters this file in Excel, and "100" that is really 112 has to be
+		// a number they can see, not prose they have to read.
+		header = append(header, fmt.Sprintf("封顶前总分 (卷面 %d分)", resp.TotalScore))
+	}
 	// A score that did not come from the student pressing 提交 has to say so
 	// where the score is read, not only in the exported code bundle. One
 	// column rather than a mark inside a cell: a teacher sorting or filtering
@@ -891,6 +929,9 @@ func (s *Server) handleExamScoresCSV(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rec = append(rec, strconv.Itoa(row.Total))
+		if resp.ScoreCap > 0 {
+			rec = append(rec, strconv.Itoa(row.RawTotal))
+		}
 		rec = append(rec, strings.Join(promoted, "；"))
 		_ = cw.Write(rec)
 	}
