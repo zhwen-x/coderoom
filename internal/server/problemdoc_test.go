@@ -313,3 +313,74 @@ func TestParseDocReportsEncodingFallback(t *testing.T) {
 		t.Errorf("没有说明用了哪种编码: %v", got.Notes)
 	}
 }
+
+// A limits line sitting after the last sample must not become part of the
+// sample. Found on a real Windows machine: 【样例输出】 was the last heading,
+// so everything after it - including 「时间限制：2 秒，内存限制：128MB」 - was
+// taken as the expected output, which is text students are shown.
+func TestTrailingLimitLineStaysOutOfSamples(t *testing.T) {
+	doc := "最大公约数\n\n【样例输入】\n12 18\n\n【样例输出】\n6\n\n时间限制：2 秒，内存限制：128MB\n"
+	got := parseProblemDoc(doc, "gcd.txt")
+	p := got.Problem
+	if len(p.Samples) != 1 {
+		t.Fatalf("样例 = %+v", p.Samples)
+	}
+	if p.Samples[0].Output != "6" {
+		t.Errorf("样例输出被掺进了别的东西: %q", p.Samples[0].Output)
+	}
+	if p.TimeLimitMS != 2000 || p.MemoryLimitMB != 128 {
+		t.Errorf("限制没读出来: %dms/%dMB", p.TimeLimitMS, p.MemoryLimitMB)
+	}
+	// The first line is the title, so 题面 is legitimately empty here; what
+	// matters is that nothing was swept up with the limits line.
+	if p.Title != "最大公约数" {
+		t.Errorf("标题 = %q", p.Title)
+	}
+	if strings.Contains(p.DescriptionMD, "时间限制") {
+		t.Errorf("限制行已经进了字段，不该又在题面里留一份: %q", p.DescriptionMD)
+	}
+}
+
+// The same line when it cannot be parsed is prose, and stays prose - it must
+// not become an empty metadata section or sprout a heading.
+func TestUnparseableLimitLineStaysProse(t *testing.T) {
+	doc := "# x\n\n## 题目描述\n正文\n\n时间限制见下表，视数据规模而定\n"
+	got := parseProblemDoc(doc, "x.md")
+	if got.Problem.TimeLimitMS != 1000 {
+		t.Errorf("时限被瞎猜成了 %d", got.Problem.TimeLimitMS)
+	}
+	if !strings.Contains(got.Problem.DescriptionMD, "时间限制见下表") {
+		t.Errorf("那句话丢了: %q", got.Problem.DescriptionMD)
+	}
+	if strings.Contains(got.Problem.DescriptionMD, "## 时间限制见下表") {
+		t.Errorf("一句普通的话被加上了小标题: %q", got.Problem.DescriptionMD)
+	}
+}
+
+// A limits line in the middle must not swallow the section after it either.
+func TestLimitLineMidDocumentKeepsFollowingSection(t *testing.T) {
+	doc := "# x\n\n时间限制：1 秒\n\n## 输入格式\n两个整数\n\n## 样例输入\n1 2\n\n## 样例输出\n3\n"
+	p := parseProblemDoc(doc, "x.md").Problem
+	if p.TimeLimitMS != 1000 {
+		t.Errorf("时限 = %d", p.TimeLimitMS)
+	}
+	if p.InputDesc != "两个整数" {
+		t.Errorf("限制行后面那一节被吞了: %q", p.InputDesc)
+	}
+	if len(p.Samples) != 1 || p.Samples[0].Output != "3" {
+		t.Errorf("样例 = %+v", p.Samples)
+	}
+}
+
+// A limit mentioned inside a sentence is prose and stays prose, but the number
+// is still worth reading out of it.
+func TestLimitInsideASentenceIsReadButKept(t *testing.T) {
+	doc := "# x\n\n## 题目描述\n本题时间限制 3 秒，请注意常数因子。\n"
+	got := parseProblemDoc(doc, "x.md")
+	if got.Problem.TimeLimitMS != 3000 {
+		t.Errorf("时限 = %d, want 3000", got.Problem.TimeLimitMS)
+	}
+	if !strings.Contains(got.Problem.DescriptionMD, "请注意常数因子") {
+		t.Errorf("那句话被吃掉了: %q", got.Problem.DescriptionMD)
+	}
+}

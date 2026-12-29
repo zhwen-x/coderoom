@@ -161,6 +161,17 @@ func splitSections(lines []string) []docSection {
 			continue
 		}
 		if !inFence {
+			// A standalone 「时间限制：2 秒，内存限制：128MB」 is metadata, not
+			// content, so it ends the section it follows. Without this it is
+			// just more text in whatever came before - and when what came
+			// before is 【样例输出】, the limits line ends up inside the sample
+			// data, where a stray line is not a cosmetic problem: that text is
+			// shown to students as the expected output.
+			if isLimitLine(line) {
+				out = append(out, docSection{kind: secLimits, body: []string{line}})
+				out = append(out, docSection{})
+				continue
+			}
 			if text, _ := headingText(line); text != "" {
 				if kind := labelKind(text); kind != "" {
 					out = append(out, docSection{kind: kind, title: text})
@@ -179,7 +190,31 @@ func splitSections(lines []string) []docSection {
 	return out
 }
 
-// trimBlank removes leading and trailing blank lines, which every section
+// isLimitLine reports whether a whole line is nothing but a limits
+// declaration. It has to parse to a real number, so 「时间限制见下表」 stays
+// prose rather than becoming an empty metadata section.
+func isLimitLine(line string) bool {
+	t := strings.TrimSpace(line)
+	t = strings.Trim(t, "#*>-　 ")
+	if t == "" || utf8.RuneCountInString(t) > 40 {
+		return false
+	}
+	lower := strings.ToLower(t)
+	hasLabel := false
+	for _, k := range []string{"时间限制", "内存限制", "空间限制", "time limit", "memory limit"} {
+		if strings.HasPrefix(lower, k) {
+			hasLabel = true
+			break
+		}
+	}
+	if !hasLabel {
+		return false
+	}
+	ms, mb := parseLimits(lower)
+	return ms > 0 || mb > 0
+}
+
+// trimBlank removes leading and trailing blank lines// trimBlank removes leading and trailing blank lines, which every section
 // collects from the blank line that separated it from the heading.
 func trimBlank(lines []string) []string {
 	i, j := 0, len(lines)
@@ -408,10 +443,12 @@ func parseProblemDoc(text, filename string) parsedDoc {
 			len(sampleOut)-len(sampleIn)))
 	}
 
-	// 「时间限制：1 秒」 written inline is not a heading and so never became a
-	// section. Scanned here as a fallback; the line itself stays in 题面,
-	// because a parse that is only a guess must not be the only place a fact
-	// survives.
+	// A limit mentioned inside a longer sentence - 「本题时间限制 1 秒，注意
+	// 常数」 - is prose, so isLimitLine leaves it alone and it stays in 题面
+	// where it belongs. The numbers are still worth having, so they are read
+	// out of it here. Only when nothing else supplied them: a document with a
+	// proper limits line has already said what it means, and re-reading the
+	// prose could overwrite it with a number from a different sentence.
 	if !limitsSeen {
 		for _, line := range limitLineRe.FindAllString(text, -1) {
 			ms, mb := parseLimits(line)
