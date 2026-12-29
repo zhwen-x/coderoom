@@ -105,6 +105,18 @@ CREATE TABLE IF NOT EXISTS exams (
   updated_at        INTEGER NOT NULL
 );
 
+-- Code handed out with a problem: the 代码框架 a student fills in rather than
+-- writing from scratch. One row per language, because which languages an exam
+-- accepts is the exam's setting and a C++ skeleton is no use to a Python
+-- answer. Lives on the problem so that a randomly drawn paper carries the
+-- right framework without anything extra.
+CREATE TABLE IF NOT EXISTS problem_templates (
+  problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  language   TEXT NOT NULL,
+  code       TEXT NOT NULL,
+  PRIMARY KEY (problem_id, language)
+);
+
 CREATE TABLE IF NOT EXISTS papers (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   exam_id      INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,

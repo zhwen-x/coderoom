@@ -81,6 +81,8 @@ const packageReadme = `CodeRoom 题库包
   <题目标题>/
     problem.json    标题、时限、内存、难度、标签、样例、计分方式、浮点容差
     题面.md          题面正文（Markdown）
+    template.cpp    发给学生的代码框架（有就带上，按语言一个文件）
+    template.py     同上，Python 的那份
     data/1.in       第 1 个测试点的输入
     data/1.out      第 1 个测试点的期望输出
     data/cases.json 每个测试点的分值与是否样例，顺序与编号对应
@@ -88,6 +90,7 @@ const packageReadme = `CodeRoom 题库包
 手工拼一个包也可以，缺的部分都有默认值：
   · 没有 problem.json  → 用文件夹名当标题，其余取默认（1 秒 / 256MB / 难度 2）
   · 没有 题面.md        → 题面为空，导入后再在题库里补
+  · 没有 template.*    → 这道题不发代码框架，学生从空白开始写
   · 没有 data/cases.json → 每个测试点 10 分、都不是样例
   · 没有 data/          → 导入成一道没有测试数据的题目，题库里会标 "0 ⚠"
 
@@ -216,6 +219,28 @@ func (s *Server) writeProblem(r *http.Request, zw *zip.Writer, dir string,
 	if err := writeZipFile(zw, dir+"/题面.md", []byte(p.DescriptionMD)); err != nil {
 		return err
 	}
+	// The handed-out 代码框架, one file per language, named by the extension a
+	// teacher would expect. Carried even by a 「不含数据」 export: a framework
+	// is part of the question, not part of the answer.
+	//
+	// Fetched here rather than read off p: ListProblems deliberately leaves
+	// Templates nil (the bank table does not show them and a bank of long
+	// skeletons is a lot of bytes for nothing), so the whole-bank export would
+	// otherwise ship a package with every framework silently missing.
+	tpls, err := s.st.Templates(r.Context(), p.ID)
+	if err != nil {
+		return err
+	}
+	for _, lang := range protocol.AllLanguages() {
+		code := tpls[lang]
+		if code == "" {
+			continue
+		}
+		if err := writeZipFile(zw,
+			fmt.Sprintf("%s/template%s", dir, templateExt(lang)), []byte(code)); err != nil {
+			return err
+		}
+	}
 	if !withData {
 		return nil
 	}
@@ -243,6 +268,39 @@ func (s *Server) writeProblem(r *http.Request, zw *zip.Writer, dir string,
 		return err
 	}
 	return writeZipFile(zw, dir+"/data/cases.json", blob)
+}
+
+// templateExt maps a language to the file extension its template is written
+// with, so a teacher opening the package sees template.cpp rather than
+// template.cpp-the-language-tag.
+func templateExt(lang string) string {
+	switch lang {
+	case "cpp":
+		return ".cpp"
+	case "c":
+		return ".c"
+	case "python":
+		return ".py"
+	}
+	return "." + lang
+}
+
+// langFromTemplateName is the reverse, for import. Returns "" for a file that
+// is not a template.
+func langFromTemplateName(base string) string {
+	lower := strings.ToLower(base)
+	if !strings.HasPrefix(lower, "template.") {
+		return ""
+	}
+	switch strings.TrimPrefix(lower, "template") {
+	case ".cpp", ".cc", ".cxx":
+		return "cpp"
+	case ".c":
+		return "c"
+	case ".py":
+		return "python"
+	}
+	return ""
 }
 
 func writeZipFile(zw *zip.Writer, name string, body []byte) error {
@@ -339,6 +397,12 @@ func (s *Server) handleImportProblems(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s：写入失败 %v，已跳过", name, err))
 			continue
+		}
+		if len(p.Templates) > 0 {
+			if err := s.st.SetTemplates(r.Context(), id, p.Templates); err != nil {
+				warnings = append(warnings,
+					fmt.Sprintf("%s：题目已导入，但代码框架写入失败 %v", name, err))
+			}
 		}
 		if len(cases) > 0 {
 			if err := s.st.ReplaceTestcases(r.Context(), id, cases); err != nil {
@@ -578,6 +642,7 @@ func readProblemFolder(files []*zip.File, folder string, budget *int64) (
 	var descFound bool
 	var dataFiles []*zip.File
 	var otherMD []*zip.File
+	var templates map[string]string
 	mangled := false
 
 	for _, f := range files {
@@ -611,6 +676,15 @@ func readProblemFolder(files []*zip.File, folder string, budget *int64) (
 			descFound = true
 		case strings.HasPrefix(rest, "data/"):
 			dataFiles = append(dataFiles, f)
+		case langFromTemplateName(rest) != "":
+			blob, err := readEntry(f, budget)
+			if err != nil {
+				return nil, nil, warnings, err
+			}
+			if templates == nil {
+				templates = map[string]string{}
+			}
+			templates[langFromTemplateName(rest)] = string(blob)
 		case strings.HasSuffix(strings.ToLower(rest), ".md"):
 			otherMD = append(otherMD, f)
 		}
@@ -654,6 +728,7 @@ func readProblemFolder(files []*zip.File, folder string, budget *int64) (
 		Tags:          meta.Tags,
 		ScoreMode:     meta.ScoreMode,
 		FloatEps:      meta.FloatEps,
+		Templates:     templates,
 	}
 
 	cases, warns, err := readLooseCases(dataFiles, budget)

@@ -262,10 +262,45 @@ function buildEditor() {
   const sel = $('#ed-lang');
   sel.addEventListener('change', () => {
     S.editor.setLanguage(sel.value);
+    syncTemplateButton();
     saveDraft();
   });
+  $('#btn-template').addEventListener('click', insertTemplate);
   $('#btn-save').addEventListener('click', () => saveDraft(true));
   $('#btn-submit').addEventListener('click', submitCurrent);
+}
+
+// currentTemplate is the 代码框架 for the problem and language on screen, or
+// '' when this problem does not hand one out.
+function currentTemplate() {
+  if (!S.current) return '';
+  const item = (S.st.paper?.items || []).find((i) => i.problem_id === S.current);
+  const tpls = item?.problem?.templates || {};
+  return tpls[$('#ed-lang').value] || '';
+}
+
+function syncTemplateButton() {
+  $('#btn-template').hidden = !currentTemplate();
+}
+
+// insertTemplate puts the framework in the editor.
+//
+// A button rather than filling the editor on open: with a button, code in the
+// editor is always something the student put there, which keeps 对账 and
+// 「结束时自动提交」 honest. It also means overwriting is a decision, so
+// anything already typed is confirmed first - losing a student's work mid-exam
+// to a misclick is not a trade worth making for one less dialog.
+function insertTemplate() {
+  const tpl = currentTemplate();
+  if (!tpl) return;
+  const now = S.editor.getValue();
+  if (now.trim() && now.trim() !== tpl.trim()) {
+    if (!confirm('编辑器里已经有代码了，插入框架会把它全部替换掉。确定吗？')) return;
+  }
+  S.editor.setValue(tpl);
+  S.dirty = true;
+  saveDraft();
+  toast('已插入代码框架');
 }
 
 async function saveDraft(explicit = false) {
@@ -324,6 +359,7 @@ function selectProblem(id) {
 
   S.editor.setLanguage(sel.value);
   S.editor.setValue(draft ? draft.code : '');
+  syncTemplateButton();
   S.dirty = false;
   $('#ed-saved').textContent = draft ? '已保存到本机' : '';
   renderMain();

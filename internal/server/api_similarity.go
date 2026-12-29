@@ -47,11 +47,16 @@ type simPair struct {
 }
 
 type simProblem struct {
-	ProblemID int64     `json:"problem_id"`
-	Title     string    `json:"title"`
-	Compared  int       `json:"compared"`
-	Skipped   []string  `json:"skipped"`
-	Pairs     []simPair `json:"pairs"`
+	ProblemID int64    `json:"problem_id"`
+	Title     string   `json:"title"`
+	Compared  int      `json:"compared"`
+	Skipped   []string `json:"skipped"`
+	// TemplateLangs names the languages whose 代码框架 was subtracted before
+	// comparing. Reported because a teacher reading 30% has to know whether
+	// the framework was taken out of it - the same number means two different
+	// things otherwise.
+	TemplateLangs []string  `json:"template_langs,omitempty"`
+	Pairs         []simPair `json:"pairs"`
 }
 
 type simReport struct {
@@ -101,6 +106,23 @@ func (s *Server) handleSimilarity(w http.ResponseWriter, r *http.Request) {
 			Pairs:     []simPair{},
 		}
 
+		// Code everyone was handed is not evidence of anything. The
+		// fingerprints of this problem's 代码框架 are subtracted from every
+		// submission before they are compared; without it the whole class
+		// shows up as copies of each other, because the tokeniser normalises
+		// identifiers and a shared skeleton of more than a few lines puts the
+		// same fingerprints in every answer.
+		bases := map[string]*similarity.Base{}
+		if tpls, err := s.st.Templates(r.Context(), g.problemID); err == nil {
+			for lang, code := range tpls {
+				if b := similarity.NewBase(lang, code); b != nil {
+					bases[lang] = b
+					p.TemplateLangs = append(p.TemplateLangs, lang)
+				}
+			}
+			sort.Strings(p.TemplateLangs)
+		}
+
 		docs := make([]similarity.Doc, 0, len(g.subs))
 		owners := make([]simStudent, 0, len(g.subs))
 		for _, sub := range g.subs {
@@ -108,7 +130,7 @@ func (s *Server) handleSimilarity(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue // the submission row outlived its file; nothing to compare
 			}
-			d := similarity.Analyse(sub.StudentNo, sub.Language, code)
+			d := similarity.AnalyseWithBase(sub.StudentNo, sub.Language, code, bases[sub.Language])
 			who := simStudent{
 				StudentNo: sub.StudentNo, Name: names[sub.StudentNo],
 				SubmissionID: sub.ID, Tokens: d.Tokens,

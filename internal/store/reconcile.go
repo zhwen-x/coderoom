@@ -29,12 +29,18 @@ type ReconcileProblem struct {
 	SnapshotAt    int64  `json:"snapshot_at"`
 	SnapshotID    int64  `json:"snapshot_id"`
 	SnapshotBytes int    `json:"snapshot_bytes"`
+	// SnapshotIsTemplate says the last snapshot is byte-identical to the
+	// 代码框架 handed out with this problem - the student inserted it and
+	// wrote nothing. That is not work: promoting it would record a framework
+	// that does not compile as their answer, and with 「结束时自动提交」 on it
+	// would happen to the whole class at once.
+	SnapshotIsTemplate bool `json:"snapshot_is_template"`
 }
 
 // Recoverable reports whether the teacher could repair this one by promoting
 // the student's last snapshot.
 func (p ReconcileProblem) Recoverable() bool {
-	return !p.HasFinal && p.HasSnapshot && p.SnapshotBytes > 0
+	return !p.HasFinal && p.HasSnapshot && p.SnapshotBytes > 0 && !p.SnapshotIsTemplate
 }
 
 type ReconcileRow struct {
@@ -85,6 +91,10 @@ func (s *Store) Reconcile(ctx context.Context, examID int64) (*ReconcileReport, 
 		Summary:         map[string]int{},
 	}
 
+	// Cached across students: a class all sits the same few problems, and this
+	// loop already runs one query per student per problem.
+	tplHashes := map[int64]map[string]bool{}
+
 	classesSeen := map[string]bool{}
 	for _, sess := range sessions {
 		classesSeen[sess.Class] = true
@@ -126,7 +136,14 @@ func (s *Store) Reconcile(ctx context.Context, examID int64) (*ReconcileReport, 
 				rp := ReconcileProblem{
 					Idx: it.Idx, ProblemID: it.ProblemID, Title: titles[it.ProblemID],
 				}
-				if err := s.fillSubmissionState(ctx, sess.ID, it.ProblemID, &rp); err != nil {
+				hashes, ok := tplHashes[it.ProblemID]
+				if !ok {
+					if hashes, err = s.templateHashesFor(ctx, it.ProblemID); err != nil {
+						return nil, err
+					}
+					tplHashes[it.ProblemID] = hashes
+				}
+				if err := s.fillSubmissionState(ctx, sess.ID, it.ProblemID, &rp, hashes); err != nil {
 					return nil, err
 				}
 				row.Problems = append(row.Problems, rp)
@@ -185,7 +202,7 @@ func classify(row ReconcileRow) string {
 			finals++
 			anyWork = true
 		}
-		if p.HasSnapshot {
+		if p.HasSnapshot && !p.SnapshotIsTemplate {
 			anyWork = true
 		}
 		if p.Recoverable() {
@@ -224,7 +241,26 @@ func (s *Store) ProblemTitles(ctx context.Context) (map[int64]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) fillSubmissionState(ctx context.Context, sessionID, problemID int64, rp *ReconcileProblem) error {
+// templateHashesFor returns the code hashes of one problem's handed-out
+// frameworks, so a snapshot can be recognised as "inserted the template and
+// wrote nothing" without opening a file.
+func (s *Store) templateHashesFor(ctx context.Context, problemID int64) (map[string]bool, error) {
+	tpls, err := s.Templates(ctx, problemID)
+	if err != nil {
+		return nil, err
+	}
+	if len(tpls) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]bool, len(tpls))
+	for _, code := range tpls {
+		out[HashCode(code)] = true
+	}
+	return out, nil
+}
+
+func (s *Store) fillSubmissionState(ctx context.Context, sessionID, problemID int64,
+	rp *ReconcileProblem, templateHashes map[string]bool) error {
 	err := s.db.QueryRowContext(ctx, `
 		SELECT created_at FROM submissions
 		WHERE session_id=? AND problem_id=? AND kind='final'
@@ -237,14 +273,19 @@ func (s *Store) fillSubmissionState(ctx context.Context, sessionID, problemID in
 		return err
 	}
 
+	var snapHash string
 	err = s.db.QueryRowContext(ctx, `
-		SELECT id, created_at, code_bytes FROM submissions
+		SELECT id, created_at, code_bytes, code_hash FROM submissions
 		WHERE session_id=? AND problem_id=? AND kind='snapshot'
 		ORDER BY id DESC LIMIT 1`, sessionID, problemID).
-		Scan(&rp.SnapshotID, &rp.SnapshotAt, &rp.SnapshotBytes)
+		Scan(&rp.SnapshotID, &rp.SnapshotAt, &rp.SnapshotBytes, &snapHash)
 	switch {
 	case err == nil:
 		rp.HasSnapshot = true
+		// Compared by hash rather than by reading the file: this runs once per
+		// student per problem, and the whole report is what a teacher waits on
+		// at the end of an exam.
+		rp.SnapshotIsTemplate = snapHash != "" && templateHashes[snapHash]
 	case errors.Is(err, sql.ErrNoRows):
 	default:
 		return err

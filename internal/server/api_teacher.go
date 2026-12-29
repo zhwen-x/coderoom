@@ -133,6 +133,10 @@ func (s *Server) handleCreateProblem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if err := s.st.SetTemplates(r.Context(), p.ID, p.Templates); err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
 	s.audit(r, "problem.create", fmt.Sprint(p.ID), map[string]any{"title": p.Title})
 	writeJSON(w, http.StatusOK, p)
 }
@@ -170,6 +174,10 @@ func (s *Server) handleUpdateProblem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "题目不存在")
 		return
 	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if err := s.st.SetTemplates(r.Context(), id, p.Templates); err != nil {
 		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}

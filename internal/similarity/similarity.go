@@ -75,8 +75,76 @@ type Match struct {
 // syntax; anything unrecognised is treated as C-like, which is the safe
 // direction - at worst a few extra tokens survive.
 func Analyse(id, lang, source string) Doc {
+	return AnalyseWithBase(id, lang, source, nil)
+}
+
+// Base is the fingerprint set of code everyone was given - a 代码框架 handed
+// out with the problem. Subtracting it is the standard answer to the "base
+// file" problem (MOSS has the same notion) and it is not optional here: the
+// tokeniser normalises identifiers, so a shared framework of more than K+W-1
+// tokens is guaranteed to put the same fingerprints in every single
+// submission. A sixty-line template under a ten-line answer makes every pair
+// in the class look like a copy, and a 查重 page where everyone is red is a
+// page nobody can use.
+type Base struct {
+	set map[uint64]bool
+}
+
+// NewBase fingerprints the handed-out code. A nil result means there was
+// nothing to subtract, which every caller treats as "compare as before".
+func NewBase(lang, source string) *Base {
+	tokens := Tokenize(lang, source)
+	if len(tokens) < K {
+		return nil
+	}
+	b := &Base{set: map[uint64]bool{}}
+	for _, h := range winnow(hashGrams(tokens, K), W) {
+		b.set[h] = true
+	}
+	if len(b.set) == 0 {
+		return nil
+	}
+	return b
+}
+
+// AnalyseWithBase fingerprints a submission and removes whatever it shares
+// with the handed-out code.
+//
+// The length check happens AFTER the subtraction, on what is left. Checking
+// first would let a ten-token answer ride through on the template's two
+// hundred tokens, and then be compared against every other ten-token answer -
+// which is precisely the situation MinTokens exists to keep out of the
+// teacher's way.
+func AnalyseWithBase(id, lang, source string, base *Base) Doc {
 	tokens := Tokenize(lang, source)
 	d := Doc{ID: id, Tokens: len(tokens)}
+
+	if base != nil {
+		kept := tokens[:0:0]
+		for _, t := range tokens {
+			kept = append(kept, t)
+		}
+		fps := winnow(hashGrams(kept, K), W)
+		own := fps[:0]
+		for _, h := range fps {
+			if !base.set[h] {
+				own = append(own, h)
+			}
+		}
+		// Tokens is reported as what is the student's own, estimated from the
+		// share of fingerprints left: the number next to a score has to be
+		// about the part being scored, not about the framework.
+		if len(fps) > 0 {
+			d.Tokens = len(tokens) * len(own) / len(fps)
+		}
+		if d.Tokens < MinTokens {
+			d.TooShort = true
+			return d
+		}
+		d.Fingerprints = own
+		return d
+	}
+
 	if len(tokens) < MinTokens {
 		d.TooShort = true
 		return d

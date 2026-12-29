@@ -342,6 +342,15 @@ type Problem struct {
 	Samples       []Sample `json:"samples"`
 	TimeLimitMS   int      `json:"time_limit_ms"`
 	MemoryLimitMB int      `json:"memory_limit_mb"`
+	// Templates is the 代码框架 handed out with this problem, keyed by
+	// language. All of them travel, not just the one for the language the
+	// student happens to have selected, so that switching language needs no
+	// round trip - the client may be mid-exam on a machine whose network is
+	// deliberately locked down.
+	//
+	// It rides the same gate as the statement: PaperItem.Problem is nil while
+	// the paper is locked, so a template cannot be read before 开考 either.
+	Templates map[string]string `json:"templates,omitempty"`
 }
 
 type PaperItem struct {

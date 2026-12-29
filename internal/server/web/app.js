@@ -1192,6 +1192,39 @@ async function openProblemEditor(id, draft) {
   };
   (p.samples || []).forEach((s) => addSample(s.input, s.output, s.note));
 
+  // 代码框架, one box per language, behind tabs so the problem editor does not
+  // grow three more full-width code boxes. Per language because which
+  // languages an exam accepts is the exam's setting, and a C++ skeleton is no
+  // use to a Python answer.
+  const tplBoxes = {};
+  const tplPanes = el('div', {});
+  const tplTabs = el('div', { class: 'row' });
+  const showTpl = (lang) => {
+    for (const l of LANG_IDS) {
+      tplPanes.querySelector(`[data-lang="${l}"]`).hidden = l !== lang;
+      tplTabs.querySelector(`[data-tab="${l}"]`).className = l === lang ? 'primary' : '';
+    }
+  };
+  for (const lang of LANG_IDS) {
+    const ta = el('textarea', { rows: '10', spellcheck: 'false' });
+    ta.value = (p.templates || {})[lang] || '';
+    tplBoxes[lang] = ta;
+    tplPanes.append(el('div', { 'data-lang': lang, hidden: lang !== LANG_IDS[0] }, ta));
+    tplTabs.append(el('button', { 'data-tab': lang, onclick: () => showTpl(lang) },
+      LANG_LABEL[lang] || lang));
+  }
+  showTpl(LANG_IDS[0]);
+  const tplSection = el('div', {},
+    el('div', { class: 'row' }, el('h3', {}, '代码框架'), tplTabs),
+    el('div', { class: 'muted small' },
+      '填了的语言，学生在答这道题时能点「插入代码框架」把它放进编辑器——' +
+      '适合「在给定框架下补全」的题目。留空就是让学生从空白写起。' +
+      '框架跟着题目走，所以随机抽题也能抽到对应的框架。'),
+    tplPanes,
+    el('div', { class: 'muted small' },
+      '查重时会把框架从每份提交里扣掉再比对，否则用了同一份框架的全班都会被标成相似。' +
+      '学生只插入框架、一个字没改的话，不算「有代码未提交」，也不会被自动补交。'));
+
   // What the parse managed to recognise, and what it could not. Shown at the
   // top of the editor rather than as a toast that disappears: it is a list of
   // which boxes to check before saving.
@@ -1227,6 +1260,8 @@ async function openProblemEditor(id, draft) {
     el('div', {},
       el('div', { class: 'row' }, el('h3', {}, '样例'), el('button', { onclick: () => addSample() }, '添加样例')),
       samples),
+    el('hr'),
+    tplSection,
   ], [
     el('button', { onclick: closeModal }, '取消'),
     el('button', {
@@ -1244,6 +1279,8 @@ async function openProblemEditor(id, draft) {
           float_eps: Number(f.eps.value),
           tags: f.tags.value.split(',').map((t) => t.trim()).filter(Boolean),
           score_mode: f.mode.value,
+          templates: Object.fromEntries(
+            LANG_IDS.map((l) => [l, tplBoxes[l].value]).filter(([, v]) => v.trim())),
         };
         try {
           if (id) await api(`/problems/${id}`, { method: 'PUT', body: JSON.stringify(body) });
@@ -1667,6 +1704,15 @@ function renderSimilarity(box, rep) {
     el('div', { class: 'row' },
       el('h3', {}, `第 ${p.problem_id} 题 ${p.title || ''}`),
       el('span', { class: 'muted' }, `参与比对 ${p.compared} 份`),
+      // A teacher reading 30% has to know whether the handed-out framework was
+      // taken out of it: the same number means two different things otherwise.
+      (p.template_langs || []).length
+        ? el('span', { class: 'tag',
+            title: '这道题发了代码框架。比对前已经把框架从每份提交里扣掉，' +
+                   '剩下的才是学生自己写的部分——否则用同一份框架的全班都会被标成相似。' +
+                   '「过短」也是按扣除后的长度判断的。',
+          }, `已扣除${p.template_langs.map((l) => LANG_LABEL[l] || l).join('/')}框架`)
+        : null,
       p.skipped.length
         ? el('span', {
             class: 'muted',

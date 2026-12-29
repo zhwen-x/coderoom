@@ -44,6 +44,11 @@ type Problem struct {
 	CreatedAt int64   `json:"created_at"`
 	UpdatedAt int64   `json:"updated_at"`
 
+	// Templates is the handed-out 代码框架 per language, filled by Get and
+	// written by Create/Update. Nil on List: the bank table does not show it
+	// and a bank of long skeletons would be a lot of bytes for nothing.
+	Templates map[string]string `json:"templates,omitempty"`
+
 	// Derived, filled by List/Get for the teacher UI.
 	CaseCount int `json:"case_count"`
 	CaseScore int `json:"case_score"`
@@ -61,6 +66,7 @@ func (p *Problem) ToProtocol() *protocol.Problem {
 		Samples:       p.Samples,
 		TimeLimitMS:   p.TimeLimitMS,
 		MemoryLimitMB: p.MemoryLimitMB,
+		Templates:     p.Templates,
 	}
 }
 
@@ -198,7 +204,13 @@ func (s *Store) GetProblem(ctx context.Context, id int64) (*Problem, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return nil, err
+	}
+	if p.Templates, err = s.Templates(ctx, id); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func (s *Store) ListProblems(ctx context.Context) ([]*Problem, error) {
@@ -406,4 +418,52 @@ func (s *Store) ListTestcases(ctx context.Context, problemID int64) ([]Testcase,
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ------------------------------------------------------- code templates
+
+// Templates returns the handed-out code for one problem, keyed by language.
+func (s *Store) Templates(ctx context.Context, problemID int64) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT language, code FROM problem_templates WHERE problem_id=?`, problemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var lang, code string
+		if err := rows.Scan(&lang, &code); err != nil {
+			return nil, err
+		}
+		out[lang] = code
+	}
+	return out, rows.Err()
+}
+
+// SetTemplates replaces a problem's handed-out code.
+//
+// Replace rather than merge, and an empty string deletes: the teacher's editor
+// shows one box per language, so what they saved is the whole truth about that
+// problem. Merging would make a cleared box mean nothing, and a teacher who
+// deleted a stale C template would find it still being handed out.
+func (s *Store) SetTemplates(ctx context.Context, problemID int64, byLang map[string]string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM problem_templates WHERE problem_id=?`, problemID); err != nil {
+			return err
+		}
+		for _, lang := range protocol.AllLanguages() {
+			code := strings.TrimSpace(byLang[lang])
+			if code == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO problem_templates(problem_id, language, code)
+				 VALUES(?,?,?)`, problemID, lang, byLang[lang]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
