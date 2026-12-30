@@ -640,9 +640,24 @@ func (a *App) hHandIn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+
+	// 交卷 ends the session, the same as the exam ending does.
+	//
+	// It used to only stamp a time: the student stayed on the paper with the
+	// editor live, and the machine was left logged in as whoever had just
+	// finished - which is the wrong thing to hand to the next person sitting
+	// down, and the reason the end-of-exam path logs out too.
+	//
+	// Order matters and is the same order syncExamEnd uses: the queued events
+	// have to reach the server while this session can still authenticate, and
+	// the lock has to come off whatever that did - which endSession
+	// guarantees, because it is the same path the student's own 返回 takes.
 	a.mu.Lock()
 	a.handedIn = true
 	a.mu.Unlock()
+	a.flushEvents(r.Context())
+	a.logger.Printf("学生交卷，已退出登录")
+	a.endSession("学生交卷", "已交卷并退出登录。考试还在进行的话，可以重新登录继续作答。")
 	writeJSON(w, http.StatusOK, a.snapshotUI())
 }
 
