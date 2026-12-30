@@ -8,6 +8,11 @@ const S = {
   serverTime: 0,       // server clock at last poll
   localAtPoll: 0,      // local clock at that same moment
   current: null,       // selected problem id
+  // Which page the middle pane is showing: 'notice' for the 考试说明,
+  // 'problem' for a statement. Null until the first render decides, which is
+  // what lets the notice open by itself without fighting the student's own
+  // choice on every poll.
+  page: null,
   editor: null,
   saveTimer: null,
   dirty: false,
@@ -233,6 +238,11 @@ $('#btn-login').addEventListener('click', async () => {
 
 function enterMain() {
   showScreen('main');
+  // A fresh session starts on no problem and lets renderMain pick the page.
+  // Without the reset, logging in as the next student would inherit the last
+  // one's selection - and, now, their page.
+  S.current = null;
+  S.page = null;
   buildEditor();
   renderMain();
   startPolling();
@@ -345,7 +355,11 @@ async function submitCurrent() {
 }
 
 function selectProblem(id) {
-  if (S.current === id) return;
+  // Nothing to select before 开考: the statements are not on this machine yet,
+  // so a click on the list would highlight a row and show an empty pane.
+  if (!S.st.paper || S.st.paper.locked) return;
+  S.page = 'problem';
+  if (S.current === id) { renderMain(); return; }
   if (S.current && S.dirty) saveDraft();
   S.current = id;
   const draft = S.st.drafts[String(id)];
@@ -376,15 +390,26 @@ function renderMain() {
 
   const items = st.paper?.items || [];
   const locked = !st.paper || st.paper.locked;
+  const notice = (st.paper?.notice_md || '').trim();
+
+  // Which page is open. The 考试说明 wins on the way in - a student who has to
+  // go looking for the rules has not read them - and while the paper is locked
+  // it is the only thing there is to show, which is the whole reason it is
+  // sent before 开考.
+  if (S.page === null) S.page = notice ? 'notice' : 'problem';
+  if (S.page === 'notice' && !notice) S.page = 'problem'; // notice removed mid-session
+  const onNotice = !!notice && (locked || S.page === 'notice');
 
   $('#locked-banner').hidden = !locked;
   if (locked) {
     $('#locked-banner').textContent =
       (st.paper?.reason || '题目尚未下发') + '。题目会在教师开考后自动出现，请保持本程序开启。';
   }
-  $('.panes').classList.toggle('locked', locked);
-  $('#pane-problem').hidden = locked;
-  document.querySelector('.pane-editor').hidden = locked;
+  // Neither page has anything to type into, so the statement pane takes the
+  // width the editor would have had.
+  $('.panes').classList.toggle('wide', locked || onNotice);
+  $('#pane-problem').hidden = locked && !onNotice;
+  document.querySelector('.pane-editor').hidden = locked || onNotice;
 
   // problem list
   const bestByProblem = {};
@@ -392,21 +417,34 @@ function renderMain() {
     const cur = bestByProblem[r.problem_id];
     if (!cur || r.score > cur.score) bestByProblem[r.problem_id] = r;
   }
-  $('#pane-list').replaceChildren(...items.map((it) => {
-    const best = bestByProblem[it.problem_id];
-    const draft = st.drafts[String(it.problem_id)];
-    return el('div', {
-      class: 'plist-item' + (it.problem_id === S.current ? ' active' : ''),
-      onclick: () => selectProblem(it.problem_id),
-    },
-      el('span', { class: 'idx' }, it.index),
-      el('span', { class: 'ttl' }, it.problem ? it.problem.title : '题目'),
-      best && st.results_visible ? el('span', { class: `v v-${best.verdict}` }, best.verdict)
-        : (draft && draft.code ? el('span', { class: 'muted small' }, '●') : null));
-  }));
+  setKids($('#pane-list'),
+    // Before the first problem, not after it: it is read first or not at all.
+    notice ? el('div', {
+      class: 'plist-item' + (onNotice ? ' active' : ''),
+      onclick: () => { S.page = 'notice'; renderMain(); },
+    }, el('span', { class: 'idx' }, '📋'), el('span', { class: 'ttl' }, noticeTitle(st))) : null,
+    items.map((it) => {
+      const best = bestByProblem[it.problem_id];
+      const draft = st.drafts[String(it.problem_id)];
+      return el('div', {
+        class: 'plist-item' + (!onNotice && it.problem_id === S.current ? ' active' : ''),
+        title: locked ? '题面在教师开考后下发' : '',
+        onclick: () => selectProblem(it.problem_id),
+      },
+        el('span', { class: 'idx' }, it.index),
+        el('span', { class: 'ttl' }, it.problem ? it.problem.title : '题目'),
+        best && st.results_visible ? el('span', { class: `v v-${best.verdict}` }, best.verdict)
+          : (draft && draft.code ? el('span', { class: 'muted small' }, '●') : null));
+    }));
 
-  if (!locked && !S.current && items.length) {
+  if (!locked && !onNotice && !S.current && items.length) {
     selectProblem(items[0].problem_id);
+    return;
+  }
+
+  if (onNotice) {
+    renderNotice(st, items, locked, notice);
+    renderStatus();
     return;
   }
 
@@ -437,6 +475,60 @@ function renderMain() {
 
   renderResults();
   renderStatus();
+}
+
+// noticeTitle names the page after what the session is. 「考试说明」 on a
+// practice reads as a mistake, and a student who thinks they are sitting an
+// exam when they are not behaves differently.
+const noticeTitle = (st) => (st.exam?.type === 'exam' ? '考试说明' : '练习说明');
+
+// renderNotice draws the 考试说明 page: the teacher's notes, then an overview
+// of this student's own paper.
+//
+// The table is derived here rather than typed by the teacher, for two reasons
+// that both come from 每人一卷: a hand-written list would be wrong for every
+// student whose paper was drawn at login, and it would go stale the moment the
+// paper is edited. Before 开考 it shows 题号 and 分值 but no titles - which is
+// exactly what the server sends at that point, and no more.
+function renderNotice(st, items, locked, notice) {
+  const total = items.reduce((a, it) => a + (it.score || 0), 0);
+  const cap = st.paper?.score_cap || 0;
+  const langs = (st.paper?.languages || []).map((l) => LANG_LABEL[l] || l).join(' / ');
+
+  setKids($('#pane-problem'), el('div', { class: 'statement' },
+    el('h2', {}, noticeTitle(st)),
+    el('div', { class: 'meta' },
+      items.length ? el('span', { class: 'tag' }, `共 ${items.length} 题`) : null,
+      langs ? el('span', { class: 'tag' }, `可用语言 ${langs}`) : null),
+    el('div', { html: md(notice) }),
+    items.length ? el('div', {},
+      el('h3', {}, '题目一览'),
+      el('table', { class: 'paper' },
+        el('thead', {}, el('tr', {},
+          el('th', { class: 'num' }, '题号'), el('th', {}, '题目'),
+          el('th', { class: 'num' }, '分值'))),
+        el('tbody', {}, items.map((it) => el('tr', {},
+          el('td', { class: 'num' }, it.index),
+          el('td', {}, it.problem
+            ? it.problem.title
+            : el('span', { class: 'muted' }, '开考后下发')),
+          el('td', { class: 'num' }, it.score))))),
+      el('p', { class: 'muted small' },
+        cap > 0 && total > cap
+          // Said plainly, because the arithmetic is the student's whole
+          // question: 120 分的卷子、100 封顶 means one lost question is
+          // survivable, and nobody should have to work that out mid-exam.
+          ? `卷面共 ${total} 分，最终成绩按 ${cap} 分封顶——有一道做不出来，可以从别处补回来。`
+          : `卷面共 ${total} 分。`),
+    ) : null,
+    locked || !items.length ? null : el('div', { class: 'row' },
+      el('button', {
+        class: 'primary',
+        // Back to the problem they were on, not to the first one: the label
+        // says 回到题目 and has to mean it.
+        onclick: () => selectProblem(S.current || items[0].problem_id),
+      }, S.current ? '回到题目' : '开始答题')),
+  ));
 }
 
 function renderResults() {

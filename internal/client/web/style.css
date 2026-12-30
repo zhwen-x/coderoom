@@ -132,7 +132,8 @@ header {
   display: grid; grid-template-columns: 180px minmax(260px, 1fr) minmax(360px, 1.2fr);
   height: calc(100% - 48px); overflow: hidden;
 }
-.panes.locked { grid-template-columns: 180px 1fr; }
+/* No editor: before 开考, and on the 考试说明 page. */
+.panes.wide { grid-template-columns: 180px 1fr; }
 .pane-list { border-right: 1px solid var(--border); overflow-y: auto; padding: .5rem; background: var(--panel); }
 .pane-problem { overflow-y: auto; padding: 1rem 1.1rem; }
 .pane-editor { border-left: 1px solid var(--border); display: flex; flex-direction: column; min-width: 0; background: var(--panel); }
@@ -155,6 +156,11 @@ header {
                  border-radius: 6px; overflow-x: auto; }
 .meta { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: .6rem; }
 .tag { font-size: 12px; padding: .1rem .45rem; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
+table.paper { border-collapse: collapse; width: 100%; font-size: 13px; margin: .4rem 0; }
+table.paper th, table.paper td { text-align: left; padding: .3rem .45rem;
+                                 border-bottom: 1px solid var(--border); }
+table.paper th { color: var(--muted); font-weight: 600; }
+table.paper th.num, table.paper td.num { text-align: right; font-family: var(--mono); width: 4.5em; }
 .sample { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; margin: .4rem 0; }
 .sample pre { margin: 0; }
 .sample .lbl { font-size: .8rem; color: var(--muted); }
@@ -232,7 +238,7 @@ pre.log {
 .empty { color: var(--muted); text-align: center; padding: 1.2rem; }
 
 @media (max-width: 980px) {
-  .panes, .panes.locked { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr; }
+  .panes, .panes.wide { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr; }
   .pane-list { border-right: none; border-bottom: 1px solid var(--border); display: flex; gap: .3rem; overflow-x: auto; }
   .plist-item { margin: 0; white-space: nowrap; }
 }

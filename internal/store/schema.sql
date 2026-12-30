@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS exams (
   -- elsewhere. 0 means no ceiling. It bounds the total only, never a single
   -- question's mark.
   score_cap         INTEGER NOT NULL DEFAULT 0,
+  -- 考试说明: the instructions page a student reads before the first problem.
+  -- Held on the exam rather than on the paper because it is the same page for
+  -- everyone even when each student draws a different paper - and because it
+  -- has to be readable before 开考, when no statement may be sent yet.
+  notice_md         TEXT NOT NULL DEFAULT '',
   policy_json       TEXT NOT NULL DEFAULT '{}',
   policy_version    INTEGER NOT NULL DEFAULT 1,
   state             TEXT NOT NULL DEFAULT 'draft',

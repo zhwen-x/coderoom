@@ -144,6 +144,12 @@ var addedColumns = []addedColumn{
 	// elsewhere. 0 means no ceiling, which is what every existing exam reads
 	// as - the feature cannot change a mark that has already been published.
 	{"exams", "score_cap", "INTEGER NOT NULL DEFAULT 0"},
+
+	// 考试说明: the page shown before the first problem and while the paper is
+	// still locked. Empty is what every existing exam reads as, and an empty
+	// notice means no such page at all - so an upgrade adds nothing to a
+	// session that was built without one.
+	{"exams", "notice_md", "TEXT NOT NULL DEFAULT ''"},
 }
 
 func (s *Store) addColumns() error {

@@ -237,9 +237,14 @@ func (s *Server) handleClientPaper(w http.ResponseWriter, r *http.Request, sess 
 	}
 
 	resp := protocol.PaperResponse{
-		Envelope:  s.envelope(exam.PolicyVersion),
-		PaperID:   paper.ID,
-		Deadline:  exam.Deadline(),
+		Envelope: s.envelope(exam.PolicyVersion),
+		PaperID:  paper.ID,
+		Deadline: exam.Deadline(),
+		// The 考试说明 and the paper's ceiling go out whether or not the paper
+		// is unlocked. They are what the student reads while waiting for 开考,
+		// and neither says anything about a particular question.
+		NoticeMD:  exam.NoticeMD,
+		ScoreCap:  exam.ScoreCap,
 		Languages: exam.Languages,
 		Items:     []protocol.PaperItem{},
 		Drafts:    []protocol.Draft{},

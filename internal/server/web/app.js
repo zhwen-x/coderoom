@@ -407,6 +407,11 @@ function examControlPanel() {
     el('p', { class: 'muted small' }, e.auto_submit_on_end
       ? '结束时自动提交未交的代码：开。写了代码但没点提交的题目会用最后一次快照补交并判题，成绩单上标明为自动补交。'
       : '结束时自动提交未交的代码：关。写了代码却没点提交的学生会列在「对账」里，由教师逐人决定。'),
+    el('p', { class: 'muted small' }, (e.notice_md || '').trim()
+      ? `考试说明：已填写 ${[...(e.notice_md || '').trim()].length} 字。学生在第一题前面读到它`
+        + (e.type === 'exam' ? '，开考前题面还没下发时也看得到。' : '。')
+      : '考试说明：空。注意事项和纪律写在「修改信息/题目」里，学生在第一题前面就能读到'
+        + (e.type === 'exam' ? '——开考前题面还没下发，那十分钟本来就没别的可看。' : '。')),
     examTiming(e),
     examLanguages(e),
     policyRow(e),
@@ -713,6 +718,27 @@ function openPolicyEditor(e) {
   ]);
 }
 
+// SAMPLE_NOTICE is the starting point the 填入示例 button drops in.
+//
+// Everything in it is true of every CodeRoom session regardless of settings -
+// how code gets in, what 保存 and 提交判题 do, that 交卷 cannot be undone, that
+// the client hands in by itself at the end. The two lines a teacher has to
+// decide say so in brackets, so nothing here can quietly become a lie about
+// the exam it is pasted into.
+const SAMPLE_NOTICE = `## 注意事项
+
+- 考试时间 90 分钟，开考 15 分钟后不得入场。（按本场情况修改）
+- 在机房 IDE 里写代码并自测，确认无误后复制粘贴到本程序的编辑器里。
+- 点「保存」只是存到本机，不算提交；要判题必须点「提交判题」。
+- 「交卷」是终局操作：交卷后会退出登录，不能再次登录、也不能再提交。
+- 时间到了程序会自动替你交卷，所以还想继续作答就不要提前交卷。
+- 遇到程序卡住、断网、机器重启，举手找监考教师，不要自己重装或换机器。
+
+## 考场纪律
+
+- 禁止与他人交流、互传代码，禁止使用手机。（按本场情况修改）
+- 本场允许查阅的资料：无。（按本场情况修改）`;
+
 // openExamEditor is both the 新建 dialog and the 修改 dialog.
 //
 // One function on purpose: two of them drift, and the half that drifts is
@@ -738,6 +764,9 @@ async function openExamEditor(edit) {
   const duration = el('input', { type: 'number', value: cur ? String(cur.duration_min || 0) : '0', min: '0' });
   const cap = el('input', { type: 'number', value: cur ? String(cur.score_cap || 0) : '0', min: '0' });
   const passcode = el('input', { value: cur ? (cur.passcode || '') : '' });
+  const notice = el('textarea', { rows: '10', spellcheck: 'false',
+    placeholder: '留空则学生看不到这一页。点右边的「填入示例」可以在模板上改。' });
+  notice.value = cur ? (cur.notice_md || '') : '';
   const roster = el('input', { type: 'checkbox' });
   roster.checked = !!(cur && cur.roster_required);
   const rejudge = el('input', { type: 'checkbox' });
@@ -859,6 +888,26 @@ async function openExamEditor(edit) {
         '快照补交并判题。成绩单上会标明是自动补交的，不会和学生自己点提交的' +
         '混为一谈。不勾选则保持原样：在「对账」里逐人决定要不要补交。'),
     ),
+    el('div', {},
+      el('div', { class: 'row' },
+        el('h3', {}, '考试说明'),
+        el('button', {
+          onclick: () => {
+            if (notice.value.trim() &&
+                !confirm('会把现在写的内容整个替换成示例，确定吗？')) return;
+            notice.value = SAMPLE_NOTICE;
+          },
+        }, '填入示例')),
+      notice,
+      el('div', { class: 'muted small' },
+        '学生在第一题前面看到这一页，开考前题面还没下发时也看得到——' +
+        '所以里面不要写题目内容，写注意事项、纪律和流程。'),
+      el('div', { class: 'muted small' },
+        '支持和题面一样的 Markdown 子集：## 标题、- 列表、**加粗**、`代码`。'),
+      el('div', { class: 'muted small' },
+        '题目一览表（题号 / 题目 / 分值 / 卷面合计）由学生端自动附在说明下面，不用自己写：' +
+        '「每人一卷」时每个学生看到的是他自己抽到的那套，开考前只显示题号和分值。'),
+    ),
     el('label', {}, '题目来源', source),
     manualWrap,
     templateWrap,
@@ -886,6 +935,7 @@ async function openExamEditor(edit) {
           allow_rejudge: rejudge.checked,
           auto_submit_on_end: autoSubmit.checked,
           score_cap: Number(cap.value) || 0,
+          notice_md: notice.value,
           languages: chosenLangs(),
           paper_template_id: useTemplate ? Number(tplSel.value) : null,
           per_student_paper: useTemplate && perStudent.checked,

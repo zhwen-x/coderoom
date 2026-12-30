@@ -258,6 +258,26 @@ type examPayload struct {
 	Items []store.PaperItemInput `json:"items"`
 }
 
+// maxNoticeBytes bounds the 考试说明. It rides down with every paper fetch, so
+// a teacher who pastes a whole handout in by accident would send it to every
+// machine in the room on every login and reconnect. 20 KB is some 6,000
+// Chinese characters - several screens of notes, and far more than anyone
+// reads before an exam.
+const maxNoticeBytes = 20 << 10
+
+// checkNotice reports whether the 考试说明 in a create/update payload is
+// within bounds, writing the refusal itself when it is not.
+func checkNotice(w http.ResponseWriter, md string) bool {
+	if len(md) <= maxNoticeBytes {
+		return true
+	}
+	writeError(w, http.StatusRequestEntityTooLarge, "notice_too_large",
+		fmt.Sprintf("考试说明过长（%d 字节，上限 %d 字节）。"+
+			"它会随每次下发试卷发给每台学生机，请只写注意事项，"+
+			"题目内容放在题库里。", len(md), maxNoticeBytes))
+	return false
+}
+
 func (s *Server) handleListExams(w http.ResponseWriter, r *http.Request) {
 	list, err := s.st.ListExams(r.Context())
 	if err != nil {
@@ -286,6 +306,9 @@ func (s *Server) handleCreateExam(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.PerStudentPaper && payload.PaperTemplateID == nil {
 		writeError(w, http.StatusBadRequest, "no_template", "「每人一卷」需要先选择组卷模板")
+		return
+	}
+	if !checkNotice(w, payload.NoticeMD) {
 		return
 	}
 	e := payload.Exam
@@ -340,6 +363,9 @@ func (s *Server) handleUpdateExam(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.PerStudentPaper && payload.PaperTemplateID == nil {
 		writeError(w, http.StatusBadRequest, "no_template", "「每人一卷」需要先选择组卷模板")
+		return
+	}
+	if !checkNotice(w, payload.NoticeMD) {
 		return
 	}
 	if payload.Items != nil && len(*payload.Items) == 0 && payload.PaperTemplateID == nil {
@@ -400,6 +426,7 @@ func (s *Server) handleUpdateExam(w http.ResponseWriter, r *http.Request) {
 		AllowRejudge:    payload.AllowRejudge,
 		AutoSubmitOnEnd: payload.AutoSubmitOnEnd,
 		ScoreCap:        payload.ScoreCap,
+		NoticeMD:        payload.NoticeMD,
 		PaperTemplateID: payload.PaperTemplateID,
 		PerStudentPaper: payload.PerStudentPaper,
 		Items:           payload.Items,

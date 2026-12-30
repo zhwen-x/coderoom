@@ -366,6 +366,18 @@ type PaperResponse struct {
 	Locked  bool        `json:"locked"` // exam not open yet: bodies withheld
 	Reason  string      `json:"reason"`
 	Items   []PaperItem `json:"items"`
+	// NoticeMD is the exam's 考试说明, shown as a page before the first
+	// problem. Deliberately *not* behind the Locked gate: a statement must
+	// not be readable before 开考, but the rules have to be, or a student
+	// reads them for the first time with the clock already running.
+	//
+	// Nothing about a specific question may be in it, which is what makes
+	// that safe - see store.Exam.NoticeMD.
+	NoticeMD string `json:"notice_md"`
+	// ScoreCap rides along for the same page: the 一览表 under the notice adds
+	// the paper up, and a paper worth 120 with a 100-mark ceiling would
+	// otherwise show the student a total they cannot reach. 0 means no cap.
+	ScoreCap int `json:"score_cap"`
 	// Languages the student may answer in, for every problem on this paper:
 	// it is the exam's setting, not each problem's.
 	Languages []string `json:"languages"`
