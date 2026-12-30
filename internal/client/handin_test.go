@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,22 +55,32 @@ func TestHandInReturnsToLogin(t *testing.T) {
 	}
 }
 
-// And the student can come back: 交卷 records a time and ends the session, it
-// does not bar them from an exam that is still running. Pressing it by mistake
-// must not cost a student the rest of their exam.
-func TestHandInThenLogInAgain(t *testing.T) {
+// 交卷 is final: the student cannot come back. The client is told so by the
+// server rather than deciding for itself, because the server is the only side
+// that knows whether a teacher has since undone it.
+func TestHandInThenCannotLogInAgain(t *testing.T) {
 	srv := newFakeServer(t)
 	app := newTestApp(t, srv.URL[len("http://"):])
 	app.testLogin(t, "2301")
 	app.handIn(t)
 
-	app.testLogin(t, "2301")
-	st := app.snapshotUI()
-	if !st.LoggedIn {
-		t.Fatal("交卷后重新登录失败")
+	app.mu.RLock()
+	up := app.up
+	app.mu.RUnlock()
+	_, err := up.Login(context.Background(), protocol.LoginRequest{
+		ExamID: 1, StudentNo: "2301", Name: "2301", ClientTime: 1,
+	})
+	if err == nil {
+		t.Fatal("交卷之后还能再次登录")
 	}
-	if st.Notice != "" {
-		t.Errorf("重新登录后还挂着上一次的提示: %q", st.Notice)
+	if !strings.Contains(err.Error(), "交卷") {
+		t.Errorf("拒绝的理由没说清: %v", err)
+	}
+	// A different student is unaffected.
+	if _, err := up.Login(context.Background(), protocol.LoginRequest{
+		ExamID: 1, StudentNo: "2302", Name: "2302", ClientTime: 1,
+	}); err != nil {
+		t.Errorf("把别的学生也挡住了: %v", err)
 	}
 }
 

@@ -657,7 +657,8 @@ func (a *App) hHandIn(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	a.flushEvents(r.Context())
 	a.logger.Printf("学生交卷，已退出登录")
-	a.endSession("学生交卷", "已交卷并退出登录。考试还在进行的话，可以重新登录继续作答。")
+	a.endSession("学生交卷", "已交卷，本场考试到此结束，不能再次登录。"+
+		"如果是误操作，请联系监考教师撤销交卷。")
 	writeJSON(w, http.StatusOK, a.snapshotUI())
 }
 

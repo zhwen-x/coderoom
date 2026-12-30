@@ -22,12 +22,15 @@ type fakeServer struct {
 	mu      sync.Mutex
 	events  []protocol.Event
 	handins int
-	block   chan struct{} // when non-nil, /events waits on it
+	// handedInStudents mirrors the server's rule that handing in closes the
+	// exam for that student.
+	handedInStudents map[string]bool
+	block            chan struct{} // when non-nil, /events waits on it
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
 	t.Helper()
-	f := &fakeServer{}
+	f := &fakeServer{handedInStudents: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/client/exams", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, protocol.ExamListResponse{
@@ -38,6 +41,18 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("POST /api/client/login", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.LoginRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		// The real server refuses a student who has handed in; the fake has to
+		// as well, or a client test can assert behaviour the product does not
+		// have.
+		f.mu.Lock()
+		done := f.handedInStudents[req.StudentNo]
+		f.mu.Unlock()
+		if done {
+			writeJSON(w, http.StatusForbidden, protocol.ErrorResponse{
+				Error: "already_handed_in", Detail: "你已经交卷，不能再次登录。",
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, protocol.LoginResponse{
 			Envelope:  protocol.Envelope{ServerTime: time.Now().UnixMilli(), PolicyVersion: 1},
 			Token:     "tok-" + req.StudentNo,
@@ -65,6 +80,9 @@ func newFakeServer(t *testing.T) *fakeServer {
 	mux.HandleFunc("POST /api/client/handin", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.handins++
+		if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tok-"); tok != "" {
+			f.handedInStudents[tok] = true
+		}
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, protocol.Envelope{ServerTime: time.Now().UnixMilli()})
 	})

@@ -238,6 +238,17 @@ func (s *Store) SessionByToken(ctx context.Context, token string) (*Session, err
 	return x, err
 }
 
+// SessionByID fetches one session, for the teacher actions that name one.
+func (s *Store) SessionByID(ctx context.Context, id int64) (*Session, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE id=?`, id)
+	sess, err := scanSession(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return sess, err
+}
+
 func (s *Store) ListSessions(ctx context.Context, examID int64) ([]*Session, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+sessionCols+` FROM sessions WHERE exam_id=? ORDER BY student_no`, examID)
@@ -365,6 +376,45 @@ func (s *Store) ClaimSilentSessions(ctx context.Context, cutoff int64) ([]*Sessi
 		return nil, err
 	}
 	return out, nil
+}
+
+// SubmittedAtFor reports when this student handed in, or nil if they have not.
+//
+// Asked before Login rather than after: Login resumes the existing row and
+// overwrites its machine and token, so by the time it returns, the evidence
+// that this is a re-entry has already been written over.
+func (s *Store) SubmittedAtFor(ctx context.Context, examID int64, studentNo string) (*int64, error) {
+	var at *int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT submitted_at FROM sessions WHERE exam_id=? AND student_no=?`,
+		examID, studentNo).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return at, err
+}
+
+// ReopenSession undoes a hand-in, letting the student log in again.
+//
+// The teacher's remedy for a misclick. Handing in is one confirmation away and
+// now closes the exam for that student, so without a way back a single stray
+// click would end their exam with nothing anyone could do - and the first time
+// that happens is in the middle of a real exam.
+//
+// The hand-in time is cleared rather than kept: it is the record of "this
+// student finished", and leaving it set while they go on answering would make
+// the dashboard and the reconciliation report say something that is no longer
+// true. The audit log is where the fact that it happened lives.
+func (s *Store) ReopenSession(ctx context.Context, sessionID int64) error {
+	res, err := s.exec(ctx,
+		`UPDATE sessions SET submitted_at=NULL WHERE id=?`, sessionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // MarkSubmitted stamps the moment a student finished (hand-in confirmed).

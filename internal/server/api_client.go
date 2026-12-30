@@ -89,6 +89,24 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 交卷 closes the exam for that student. Checked here, before anything is
+	// written: Login resumes the existing row and overwrites its machine and
+	// token, so after it returns there is no longer any sign that this was a
+	// re-entry.
+	//
+	// A student who handed in by mistake is not stuck - the teacher can undo
+	// it from the invigilation page - but the client cannot undo it for them,
+	// which is the whole point of the setting.
+	if at, err := s.st.SubmittedAtFor(r.Context(), req.ExamID, req.StudentNo); err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	} else if at != nil {
+		writeJSONError(w, http.StatusForbidden, "already_handed_in",
+			"你已经交卷，不能再次登录。如果是误操作，请联系监考教师撤销交卷。",
+			map[string]any{"submitted_at": *at})
+		return
+	}
+
 	paper, err := s.st.EnsurePaperForStudent(r.Context(), exam, req.StudentNo)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusConflict, "no_paper", "教师尚未为该考试配置试卷")
@@ -364,6 +382,14 @@ func (s *Server) handleClientSubmit(w http.ResponseWriter, r *http.Request, sess
 	}
 	if ok, reason := exam.AcceptsSubmissions(store.NowMS()); !ok {
 		writeError(w, http.StatusForbidden, "closed", reason)
+		return
+	}
+	// The login gate already stops a handed-in student coming back, but a
+	// token outlives the client that was issued it - the client drops its own
+	// on hand-in, and anything that kept one must not get a second bite.
+	if sess.SubmittedAt != nil {
+		writeError(w, http.StatusForbidden, "already_handed_in",
+			"你已经交卷，不能再提交。如果是误操作，请联系监考教师撤销交卷。")
 		return
 	}
 

@@ -1550,7 +1550,26 @@ function viewMonitor() {
             ? el('span', { class: 'muted' }, fmtTime(x.last_heartbeat_at))
             : (x.online ? '正常'
               : el('span', { class: 'warn' }, `失联 ${fmtDur(x.silent_for_ms)}`))),
-          el('td', {}, x.submitted_at ? fmtTime(x.submitted_at) : '-'),
+          // 交卷 closes the exam for that student, so this column is also
+          // where it gets undone: a misclick must have a way back, and the
+          // teacher is the only one who can give it.
+          el('td', { class: 'row' }, x.submitted_at
+            ? el('span', {}, fmtTime(x.submitted_at),
+                el('button', {
+                  class: 'icon',
+                  title: '撤销交卷，让这名学生可以重新登录继续作答',
+                  onclick: async (ev) => {
+                    ev.stopPropagation();
+                    if (!confirm(`撤销 ${x.name}(${x.student_no}) 的交卷？\n\n` +
+                      '他将可以重新登录继续作答，原来的交卷时间会被清除。')) return;
+                    try {
+                      const r = await api(`/sessions/${x.id}/reopen`, { method: 'POST' });
+                      toast(r.message || '已撤销交卷');
+                      renderSessions(await api(`/exams/${S.examId}/sessions`));
+                    } catch (e) { toast(e.message, true); }
+                  },
+                }, '↩'))
+            : '-'),
         )))))
         : el('div', { class: 'empty' }, '还没有学生登录。'));
   };

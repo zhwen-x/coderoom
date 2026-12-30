@@ -246,6 +246,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /api/teacher/exams/{id}/judge", s.admin(s.handleJudgeExam))
 	mux.HandleFunc("POST /api/teacher/exams/{id}/release", s.admin(s.handleReleaseResults))
 	mux.HandleFunc("GET /api/teacher/exams/{id}/sessions", s.admin(s.handleExamSessions))
+	mux.HandleFunc("POST /api/teacher/sessions/{id}/reopen", s.admin(s.handleReopenSession))
 	mux.HandleFunc("GET /api/teacher/exams/{id}/submissions", s.admin(s.handleExamSubmissions))
 	mux.HandleFunc("GET /api/teacher/exams/{id}/scores", s.admin(s.handleExamScores))
 	mux.HandleFunc("GET /api/teacher/exams/{id}/scores.csv", s.admin(s.handleExamScoresCSV))

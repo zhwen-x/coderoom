@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -376,6 +377,46 @@ func (s *Server) handleExamSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleReopenSession undoes one student's hand-in so they can log in again.
+//
+// The remedy for a misclick. Handing in is one confirmation away and closes
+// the exam for that student, so without a way back a single stray click would
+// end their exam with nothing anyone could do about it - and the first time
+// that happens will be in the middle of a real one.
+func (s *Server) handleReopenSession(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_id", "会话 ID 无效")
+		return
+	}
+	sess, err := s.st.SessionByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if sess.SubmittedAt == nil {
+		writeError(w, http.StatusConflict, "not_handed_in",
+			"这名学生还没有交卷，不需要撤销")
+		return
+	}
+	if err := s.st.ReopenSession(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.audit(r, "session.reopen", fmt.Sprint(id), map[string]any{
+		"student_no": sess.StudentNo, "name": sess.Name,
+		"was_submitted_at": *sess.SubmittedAt,
+	})
+	s.logger.Printf("撤销交卷：%s(%s) 可以重新登录了", sess.Name, sess.StudentNo)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": fmt.Sprintf("已撤销 %s 的交卷，他可以重新登录继续作答", sess.Name),
+	})
 }
 
 func (s *Server) handleExamEvents(w http.ResponseWriter, r *http.Request) {

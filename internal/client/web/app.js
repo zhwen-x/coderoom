@@ -536,14 +536,13 @@ function renderStatus() {
 $('#btn-handin').addEventListener('click', async () => {
   if (S.dirty) await saveDraft();
   const pending = S.st.pending_uploads;
-  // Says what actually happens now: 交卷 ends the session. The old wording
-  // promised 「交卷后仍可继续提交」, which stopped being true the moment
-  // handing in started logging out.
   const msg = (pending
     ? `还有 ${pending} 份代码尚未上传到服务端，交卷会先尝试上传。\n\n`
     : '')
-    + '确认交卷？交卷后会退出登录回到登录界面，教师会看到你的交卷时间。\n'
-    + '考试还在进行的话，可以重新登录继续作答。';
+    + '确认交卷？\n\n'
+    + '交卷后会退出登录，并且【不能再次登录、不能再提交】。\n'
+    + '还想继续作答就先不要交卷——时间到了会自动交。\n\n'
+    + '确定现在交卷吗？';
   if (!confirm(msg)) return;
   try {
     const st = await call('/handin', {});
